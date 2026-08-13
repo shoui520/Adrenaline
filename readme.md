@@ -9,6 +9,24 @@ Adrenaline is a software that modifies the official PSP Emulator using [taiHEN C
 to make it run a PSP 6.61 custom firmware. Thanks to the power of taiHEN, Adrenaline can
 inject custom code into the IPL which allows unsigned code to run at boottime.
 
+Low-latency sharp 2x PSP scaling
+--------------------------------
+This fork includes a hardware-tested direct IFTU path for PSP games. It gives
+the exact 2x image of Sharp Bilinear Simple without the additional frame of
+latency from Adrenaline's Vita2D/GXM filtering path when all of these settings
+are used on a handheld Vita:
+
+- Graphics Filtering: `Sharp Bilinear Simple (No Scanlines)`
+- Smooth Graphics: `No`
+- F.lux Filter Color: `None`
+- PSP screen scale: `2.000 x 2.000`
+- Official Sony PSP compatibility setting, Bilinear Filtering: `Off`
+
+Other filters, scales, PS1 mode, and PS TV continue to use Adrenaline's
+existing rendering paths. The rebuilt `adrenaline_kernel.skprx` and
+`adrenaline_user.suprx` are a matched pair; update both and fully reboot the
+Vita before launching Adrenaline.
+
 How to update
 -------------
 If you have already been using Adrenaline, simply open Adrenaline.vpk as zip file and copy all modules from sce_module to ux0:app/PSPEMUCFW/sce_module.

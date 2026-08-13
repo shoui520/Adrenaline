@@ -22,6 +22,7 @@
 #include <psp2kern/kernel/threadmgr.h>
 #include <psp2kern/kernel/sysmem.h>
 #include <psp2kern/kernel/cpu.h>
+#include <psp2kern/lowio/iftu.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -42,12 +43,43 @@ static tai_hook_ref_t SceGrabForDriver_E9C25A28_ref;
 static tai_hook_ref_t sceCompatSecSetSSRAMAclRef;
 static tai_hook_ref_t ksceSblAimgrIsDEXRef;
 static tai_hook_ref_t ksceKernelStartPreloadedModulesRef;
+static tai_hook_ref_t ksceIftuSetInputFrameBufferRef;
+
+static SceUID ksceIftuSetInputFrameBufferHook = -1;
+static volatile int pspemu_direct_sharp_scale = 0;
 
 static int hooks[8];
 static int n_hooks = 0;
 
 static SceUID extra_1_blockid = -1, extra_2_blockid = -1;
 static uint32_t module_nid;
+
+static int ksceIftuSetInputFrameBufferPatched(int plane, SceIftuPlaneState *state, int bilinear, int sync_mode) {
+  /*
+   * The PSP framebuffer is exactly half the Vita panel in both axes.  Point
+   * sampling in IFTU therefore produces the same 2x pixel replication as
+   * Sharp Bilinear Simple at the default 960x544 output, without routing the
+   * frame through the user-mode GXM compositor and its display queue.
+   */
+  if (pspemu_direct_sharp_scale && bilinear == 1 && state &&
+      state->fb.width == 480 && state->fb.height == 272) {
+    bilinear = 0;
+  }
+
+  return TAI_CONTINUE(int, ksceIftuSetInputFrameBufferRef,
+                      plane, state, bilinear, sync_mode);
+}
+
+int kuSetPspemuDirectSharpScale(int enabled) {
+  if (ksceIftuSetInputFrameBufferHook < 0) {
+    pspemu_direct_sharp_scale = 0;
+    return ksceIftuSetInputFrameBufferHook;
+  }
+
+  pspemu_direct_sharp_scale = enabled != 0;
+  __sync_synchronize();
+  return 0;
+}
 
 static SceUID ksceKernelAllocMemBlockPatched(const char *name, SceKernelMemBlockType type, int size, SceKernelAllocMemBlockKernelOpt *optp) {
   SceUID blockid = TAI_CONTINUE(SceUID, ksceKernelAllocMemBlockRef, name, type, size, optp);
@@ -161,6 +193,11 @@ void _start() __attribute__ ((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
   int res;
 
+  /* SceDisplay feeds compatibility framebuffers to IFTU. */
+  ksceIftuSetInputFrameBufferHook = taiHookFunctionImportForKernel(
+    KERNEL_PID, &ksceIftuSetInputFrameBufferRef, "SceDisplay",
+    0xCAFCFE50, 0x7CE0C4DA, ksceIftuSetInputFrameBufferPatched);
+
   // Tai module info
   tai_module_info_t info;
   info.size = sizeof(tai_module_info_t);
@@ -209,6 +246,13 @@ int module_start(SceSize args, void *argp) {
 }
 
 int module_stop(SceSize args, void *argp) {
+  pspemu_direct_sharp_scale = 0;
+  if (ksceIftuSetInputFrameBufferHook >= 0) {
+    taiHookReleaseForKernel(ksceIftuSetInputFrameBufferHook,
+                           ksceIftuSetInputFrameBufferRef);
+    ksceIftuSetInputFrameBufferHook = -1;
+  }
+
   taiHookReleaseForKernel(hooks[--n_hooks], ksceKernelStartPreloadedModulesRef);
   taiHookReleaseForKernel(hooks[--n_hooks], ksceSblAimgrIsDEXRef);
   taiHookReleaseForKernel(hooks[--n_hooks], SceGrabForDriver_E9C25A28_ref);

@@ -11,3 +11,4 @@ AdrenalineKernel:
       syscall: true
       functions:
         - kuCtrlPeekBufferPositive
+        - kuSetPspemuDirectSharpScale

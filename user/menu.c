@@ -88,6 +88,8 @@ static char *yes_no_options[] = { "Yes", "No" };
 static char *ms_location_options[] = { "ux0:pspemu", "ur0:pspemu", "imc0:pspemu", "xmc0:pspemu", "uma0:pspemu" };
 static char *usbdevice_options[] = { "Memory Card", "Internal Storage", "sd2vita", "psvsd" };
 
+#define GRAPHICS_FILTER_SHARP_BILINEAR_SIMPLE 5
+
 static MenuEntry main_entries[] = {
   { "Enter Standby Mode",        MENU_ENTRY_TYPE_CALLBACK, 0, EnterStandbyMode, NULL, NULL, 0 },
   { "Open Official Settings",    MENU_ENTRY_TYPE_CALLBACK, 0, OpenOfficialSettings, NULL, NULL, 0 },
@@ -474,9 +476,27 @@ int AdrenalineDraw(SceSize args, void *argp) {
   // keep track of entering pops mode
   int lastPops = 0;
 
+  /* Cache the kernel scaler state so a syscall is only made on a change. */
+  int direct_sharp_scale_requested = -1;
+  int direct_sharp_scale_active = 0;
+  int is_vita_tv = sceKernelIsPSVitaTV();
+
   while (1) {
     int draw_native = *(uint32_t *)CONVERT_ADDRESS(DRAW_NATIVE);
     SceAdrenaline *adrenaline = (SceAdrenaline *)CONVERT_ADDRESS(ADRENALINE_ADDRESS);
+
+    int request_direct_sharp_scale =
+      !is_vita_tv && !adrenaline->pops_mode && !draw_native &&
+      config.graphics_filtering == GRAPHICS_FILTER_SHARP_BILINEAR_SIMPLE &&
+      config.no_smooth_graphics != 0 && config.flux_mode == 0 &&
+      config.psp_screen_scale_x == 2.0f &&
+      config.psp_screen_scale_y == 2.0f;
+
+    if (request_direct_sharp_scale != direct_sharp_scale_requested) {
+      int res = kuSetPspemuDirectSharpScale(request_direct_sharp_scale);
+      direct_sharp_scale_requested = request_direct_sharp_scale;
+      direct_sharp_scale_active = request_direct_sharp_scale && res >= 0;
+    }
 
     // pause/unpause pops once after switching from psp to pops mode
     // this pause/unpause fixes slowdown in PS1 games that used to require manually entering/exiting menu
@@ -546,9 +566,25 @@ int AdrenalineDraw(SceSize args, void *argp) {
     }
 
     // Do not draw if dialog is running
-    if (sceCommonDialogIsRunning() || (config.graphics_filtering == 0 && menu_open == 0 && draw_native == 0)) {
+    if (sceCommonDialogIsRunning() ||
+        ((config.graphics_filtering == 0 || direct_sharp_scale_active) &&
+         menu_open == 0 && draw_native == 0)) {
       sceDisplayWaitVblankStart();
       continue;
+    }
+
+    /*
+     * vita2d permits two pending display swaps.  That throughput-oriented
+     * queue lets the custom filtering path get frames ahead of the display,
+     * while Original bypasses vita2d and presents the PSP framebuffer
+     * directly.  Keep the no-scanlines filter to one in-flight frame by
+     * retiring the previous swap before sampling the next PSP framebuffer.
+     *
+     * The preceding iteration has already synchronized with the PSP LCDC, so
+     * doing this here avoids adding a second vblank wait to the render path.
+     */
+    if (request_direct_sharp_scale && !direct_sharp_scale_active) {
+      sceGxmDisplayQueueFinish();
     }
 
     // Draw display
@@ -564,7 +600,7 @@ int AdrenalineDraw(SceSize args, void *argp) {
       shader = advanced_aa_shader;
     else if (config.graphics_filtering == 4)
       shader = lcd3x_shader;
-    else if (config.graphics_filtering == 5)
+    else if (config.graphics_filtering == GRAPHICS_FILTER_SHARP_BILINEAR_SIMPLE)
       shader = sharp_simple_shader;
     else
       shader = opaque_shader;
