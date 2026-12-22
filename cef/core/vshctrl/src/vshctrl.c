@@ -225,13 +225,18 @@ static const char *g_iso_modules[] = {
 };
 static int (*_isoSwapUmdFile)(const char *new_file_path, char *previous, SceSize previous_size) =
     NULL;
-static int findSwapIsoFunction() {
+static int (*_infernoSetDiscType)(int type) = NULL;
 
+static int findSwapIsoFunction(void) {
     for (int i = 0; i < 4; i++) {
         _isoSwapUmdFile =
             (void *)sctrlHENFindFunction(g_iso_modules[i], "isoCtrl_driver", 0xBBF7527A);
 
         if (_isoSwapUmdFile != NULL) {
+            if (i == 0) {
+                _infernoSetDiscType =
+                    (void *)sctrlHENFindFunction(g_iso_modules[i], "inferno_driver", 0xCF8299BE);
+            }
             return 1;
         }
     }
@@ -250,11 +255,25 @@ int vctrlMountIso(const char *path) {
 
     // TODO: DONT REMOVE: WIP
     if (_isoSwapUmdFile == NULL) {
-        int res = findSwapIsoFunction();
+        findSwapIsoFunction();
     }
 
     if (_isoSwapUmdFile != NULL) {
-        _isoSwapUmdFile(path, NULL, 0);
+        sctrlSESetDiscType(type);
+        if (_infernoSetDiscType != NULL) {
+            _infernoSetDiscType(type);
+        }
+
+        int res = _isoSwapUmdFile(path, NULL, 0);
+        if (res < 0) {
+            pspSdkSetK1(k1);
+            return res;
+        }
+
+        strncpy(g_mounted_iso, path, 63);
+        g_mounted_iso[63] = '\0';
+        g_has_umd_iso = 1;
+
         pspSdkSetK1(k1);
         return 1;
     } else {

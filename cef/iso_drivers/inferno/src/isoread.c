@@ -17,8 +17,10 @@
 
 #include <string.h>
 
+#include <psperror.h>
 #include <pspkernel.h>
 #include <pspreg.h>
+#include <pspsdk.h>
 #include <pspsysmem.h>
 #include <pspthreadman_kernel.h>
 #include <pspumd.h>
@@ -105,36 +107,76 @@ int isoReopenUmdFile(void) {
 }
 
 int isoSwapUmdFile(const char *new_file_path, char *previous, SceSize previous_size) {
+    if (new_file_path == NULL || new_file_path[0] == '\0') {
+        return SCE_EINVAL;
+    }
+
+    u32 k1 = pspSdkSetK1(0);
     char old_path[MAX_ISO_PATH_SIZE] = {0};
     memcpy(old_path, g_iso_fn, MAX_ISO_PATH_SIZE);
 
     int was_active = (sceUmdGetDriveStat() & PSP_UMD_READY) != 0;
 
-    // 1) Eject. sceUmdDeactivate is what fires the UMD callback the XMB listens
-    // to, so the Game column knows the disc is gone.
+    // 1) Eject: deactivate disc0: and notify listeners that the disc is gone.
+    int unassign_res = -1;
     if (was_active) {
-        sceUmdDeactivate(1, "disc0:");
+        unassign_res = sceUmdDeactivate(1, "disc0:");
     }
     sceUmdSetDriveStatus(PSP_UMD_NOT_PRESENT | PSP_UMD_CHANGED);
     sceKernelDelayThread(300000);
 
-    // 2) Tear down the old ISO state. Close the FD and drop the mounts so no
-    // stale ISOFileSystem/ISOBlockSystem survives.
+    // Retry unassigning disc0: once XMB/apps have reacted to PSP_UMD_NOT_PRESENT
+    // and closed any open handles, so sceIsofs_driver cleanly tears down its mount.
+    if (unassign_res < 0 || infernoHasInsertEjectCallback()) {
+        sceIoUnassign("disc0:");
+    }
+
+    int still_mounted = infernoHasInsertEjectCallback();
+
+    // 2) Tear down old ISO state under the UMD semaphore.
+    int locked = (g_umd9660_sema_id >= 0 && sceKernelWaitSema(g_umd9660_sema_id, 1, NULL) >= 0);
+
+    infernoCacheInvalidate();
     iso_close();
+
+    if (locked) {
+        sceKernelSignalSema(g_umd9660_sema_id, 1);
+        locked = 0;
+    }
+
     sceKernelDelayThread(100000);
 
-    // 3) Point the driver at the new file and open it.
+    // 3) Point the driver at the new file, open it, and refresh the cached PVD
+    // buffer (`g_sector_buf`) that sceIsofs_driver reads via devctl 0x01E28035.
+    locked = (g_umd9660_sema_id >= 0 && sceKernelWaitSema(g_umd9660_sema_id, 1, NULL) >= 0);
+
     isoSetUmdFile(new_file_path);
     int res = iso_open();
-    sceKernelDelayThread(20000);
+    if (res >= 0) {
+        infernoCacheInvalidate();
+        infernoResetReadPos();
+        res = infernoReadPvd();
+    }
 
     if (res < 0) {
-        // reset and reopen previous filepath
+        // Reset and reopen previous filepath
+        iso_close();
         isoSetUmdFile(old_path);
-        iso_open();
-        sceIoLseek32(g_iso_fd, 0, PSP_SEEK_SET);
+        if (iso_open() >= 0) {
+            infernoCacheInvalidate();
+            infernoResetReadPos();
+            infernoReadPvd();
+            sceIoLseek32(g_iso_fd, 0, PSP_SEEK_SET);
+        }
+
+        if (locked) {
+            sceKernelSignalSema(g_umd9660_sema_id, 1);
+        }
 
         if (was_active) {
+            if (still_mounted) {
+                infernoNotifyInsertEject(1);
+            }
             sceUmdActivate(1, "disc0:");
         }
         sceKernelDelayThread(20000);
@@ -142,12 +184,25 @@ int isoSwapUmdFile(const char *new_file_path, char *previous, SceSize previous_s
         sceKernelDelayThread(20000);
         logmsg("[ERROR]: %s: Failed to swap UMD file: %s: 0x%08X\n", __func__, new_file_path, res);
 
+        pspSdkSetK1(k1);
         return res;
     }
 
     sceIoLseek32(g_iso_fd, 0, PSP_SEEK_SET);
+
+    if (locked) {
+        sceKernelSignalSema(g_umd9660_sema_id, 1);
+    }
+
+    sceKernelDelayThread(20000);
     sceUmdSetDriveStatus(PSP_UMD_PRESENT | PSP_UMD_INITING | PSP_UMD_CHANGED);
     sceKernelDelayThread(200000);
+
+    // If sceIsofs_driver stayed mounted because a handle kept disc0: busy,
+    // notify its insert/eject callback so it reloads the PVD and path table.
+    if (still_mounted) {
+        infernoNotifyInsertEject(1);
+    }
 
     res = sceUmdActivate(1, "disc0:");
     if (res < 0) {
@@ -164,5 +219,6 @@ int isoSwapUmdFile(const char *new_file_path, char *previous, SceSize previous_s
     }
 
     logmsg("[INFO]: %s: UMD file swapped from `%s` to `%s`\n", __func__, old_path, new_file_path);
+    pspSdkSetK1(k1);
     return 0;
 }
