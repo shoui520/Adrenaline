@@ -2194,6 +2194,14 @@ static void submit_cmode_clear_gpu(GxmGeCtx *c, const GeState *ge,
     c->scene_draw_count++;
     c->gxm_state_valid = 0;
 
+    if (do_clr_st) {
+        if (is_full)
+            vfb->alpha_state = GE_ALPHA_SAME;
+        vfb->alpha_zbp = z_off;
+        if (c->cur_depth)
+            c->cur_depth->stencil_fb = vfb->vram_off;
+    }
+
     if (clr_depth && c->cur_depth) {
         if (is_full && ((vfb->psp_w == 480U && vfb->psp_h == 272U) || geVfbIsLargeOff(c, fbp))) {
             c->cur_depth->z_clean_valid = 1;
@@ -2390,7 +2398,7 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
         fkey.tec_reg = ge->regs[GE_CMD_CLUT];
     if (kind == GE_FVK_INDEX16) {
         const uint32_t *area = c->bound_tex_area;
-        fkey.tec_reg |= c->bound_tex_is_4444 ? 0x80000000U : 0U;
+        fkey.tec_reg |= c->bound_tex_fmt << 28;
         fkey.cref_reg = area[0] | (area[1] << 11) | ((area[2] >> 5) << 22) | ((area[3] >> 5) << 27);
     }
     if (fix) {
@@ -2462,7 +2470,7 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
                 0.0f
             };
             float steps[4];
-            ge_lookup16_uniforms(clut, c->bound_tex_is_4444, steps, lk);
+            ge_lookup16_uniforms(clut, c->bound_tex_fmt, steps, lk);
             ge_uni_f4(fbuf, &v->alpha_test, steps);
             ge_uni_f4(fbuf, &v->fix_b, part);
         } else {
@@ -2912,6 +2920,25 @@ static void compute_through_extent(GxmGeCtx *c, const GeVertex *gpu_v,
 
     c->bind_ext_x = (uint32_t)max_x + 1U;
     c->bind_ext_y = (uint32_t)max_y + 1U;
+}
+
+/* Keep track of where the newest alpha of a target is, see GE_ALPHA_SAME */
+static void note_alpha_write(GxmGeCtx *c, GeVfb *v, const GeState *ge, int ste, int abe_en, uint32_t psm)
+{
+    if (psm == GE_PSM_5650 || (ge->regs[GE_CMD_PMSK2] & 0xFFU) == 0xFFU)
+        return;
+
+    if (ste) {
+        if ((ge->regs[GE_CMD_SOP] & 0x00070707U) == 0U || c->cur_depth == NULL)
+            return;
+        v->alpha_state = (v->alpha_state == GE_ALPHA_SAME || v->alpha_state == GE_ALPHA_STENCIL)
+                       ? GE_ALPHA_STENCIL : GE_ALPHA_MIXED;
+        v->alpha_zbp   = c->cur_depth->zbp_off;
+        c->cur_depth->stencil_fb = v->vram_off;
+    } else if (!abe_en) {
+        v->alpha_state = (v->alpha_state == GE_ALPHA_SAME || v->alpha_state == GE_ALPHA_COLOUR)
+                       ? GE_ALPHA_COLOUR : GE_ALPHA_MIXED;
+    }
 }
 
 /*
@@ -3863,6 +3890,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         st_key[1] = 0U;
         st_key[2] = 0U;
     }
+    note_alpha_write(c, vfb, ge, ste, abe_en, psm);
 
     /* ---- Apply Only Changed GXM Pipeline States ---- */
     int sv = c->gxm_state_valid;

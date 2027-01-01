@@ -597,6 +597,14 @@ int geTexCacheInit(GxmGeCtx *c)
     c->fs_blit_idx[0] = 0; c->fs_blit_idx[1] = 1; c->fs_blit_idx[2] = 2;
     c->fs_blit_idx[3] = 2; c->fs_blit_idx[4] = 1; c->fs_blit_idx[5] = 3;
 
+    /* What alpha a stencil value stands for, in the last 3 KiB of the same block */
+    c->alpha_palettes = c->dummy_white + 256U;
+    for (uint32_t i = 0; i < 256U; ++i) {
+        c->alpha_palettes[i]        = (i & 1U) ? 0xFF000000U : 0U;
+        c->alpha_palettes[256U + i] = ((i & 15U) * 17U) << 24;
+        c->alpha_palettes[512U + i] = i << 24;
+    }
+
     sceGxmTextureInitLinear(&c->dummy_tex, c->dummy_white,
                             SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8, 8, 0);
     sceGxmTextureSetMinFilter(&c->dummy_tex, SCE_GXM_TEXTURE_FILTER_POINT);
@@ -845,10 +853,11 @@ static int resolve_indexed16_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint
     if (v == NULL || !v->has_ever_drawn)
         return 0;
 
-    /* The alpha bits of 4444 are in the stencil, and nothing was seen to look at them here */
+    /* The alpha bits may be in the stencil, and nothing was seen to look at them here */
     uint32_t clut = ge->regs[GE_CMD_CLUT];
     uint32_t bits = ((clut >> 8) & 0xFFU) << ((clut >> 2) & 0x1FU);
-    if (v->psp_fmt != GE_PSM_5650 && (v->psp_fmt != GE_PSM_4444 || (bits & 0xF000U) != 0U))
+    uint32_t alpha = (v->psp_fmt == GE_PSM_4444) ? 0xF000U : (v->psp_fmt == GE_PSM_5551) ? 0x8000U : 0U;
+    if (v->psp_fmt == GE_PSM_8888 || (bits & alpha) != 0U)
         return 0;
 
     if (w <= GE_LOOKUP_SIZE && h <= GE_LOOKUP_SIZE && w <= v->psp_w && h <= v->psp_h) {
@@ -872,7 +881,7 @@ static int resolve_indexed16_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint
     out_rtt_uv_scale[0]  = (float)w / (float)v->psp_w;
     out_rtt_uv_scale[1]  = (float)h / (float)v->psp_h;
     c->bound_tex_lookup  = GE_FVK_INDEX16;
-    c->bound_tex_is_4444 = (v->psp_fmt == GE_PSM_4444);
+    c->bound_tex_fmt     = v->psp_fmt;
     c->bound_tex_area[0] = (w < v->psp_w) ? w * v->scale : v->gxm_w;
     c->bound_tex_area[1] = (h < v->psp_h) ? h * v->scale : v->gxm_h;
     c->bound_tex_area[2] = v->gxm_w;
@@ -915,6 +924,10 @@ void geTexCacheResolve(GxmGeCtx *c, GeState *ge, SceGxmTexture *out_tex,
     if (is_vram_tex && !eff_swz && !is_dxt && psm <= GE_PSM_8888) {
         GeVfb *rtt = geVfbFindTexture(c, tbp, tbw, w, h);
         if (rtt != NULL) {
+            /* TFUNC bit 8: the alpha of the texture counts */
+            if (psm != GE_PSM_5650 && ((ge->regs[GE_CMD_TFUNC] >> 8) & 1U) != 0U &&
+                (ge->regs[GE_CMD_FBP] & PSP_VRAM_MASK) != rtt->vram_off)
+                geVfbFetchAlpha(c, rtt);
             SceGxmTexture t = *geVfbTexture(c, rtt);
             apply_psp_sampler(&t, ge, !rtt->is_tiled);
             *out_tex            = t;

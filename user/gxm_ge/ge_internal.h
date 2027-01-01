@@ -504,6 +504,7 @@ typedef struct {
     SceGxmVertexProgram    *blit_vp;
     SceGxmFragmentProgram  *blit_fp;
     SceGxmFragmentProgram  *lookup_fp;
+    SceGxmFragmentProgram  *lookup_a_fp;    /* writes alpha only */
     const SceGxmProgramParameter *l_part;
     const SceGxmProgramParameter *l_steps;
     const SceGxmProgramParameter *l_to_pal;
@@ -621,8 +622,20 @@ typedef struct {
     int                         z_clean_valid;
     float                       z_clean_val;
     uint32_t                    last_frame; /* frame_no of the last scene that used it */
+    uint32_t                    stencil_fb; /* vram_off of the target its stencil was last written for */
     uint8_t                     tie_rank[GE_TIE_SLOTS];
 } GeDepthBuf;
+
+/*
+ * On the PSP, the alpha of a target and its stencil are the same bits. Here they are not: this
+ * says which of the two has the newest ones.
+ */
+enum {
+    GE_ALPHA_SAME,      /* both */
+    GE_ALPHA_STENCIL,   /* the stencil, see geVfbFetchAlpha() */
+    GE_ALPHA_COLOUR,
+    GE_ALPHA_MIXED      /* it differs from pixel to pixel */
+};
 
 /* Virtual Framebuffer (960x544 display FB or 2x RTT) */
 typedef struct {
@@ -659,6 +672,8 @@ typedef struct {
     int                  foreign;       /* 0, or how far foreign_write_check() got, see there */
     uint32_t             foreign_frame; /* frame_no of its last check */
     uint32_t             depth_frame;   /* frame_no + 1 when last drawn with depth or stencil */
+    uint32_t             alpha_state;   /* GE_ALPHA_* */
+    uint32_t             alpha_zbp;     /* depth buffer with that stencil */
     uint32_t             sampled_frame; /* frame_no + 1 when last sampled as a texture */
     uint32_t             grown_x;       /* small passes drawn strip by strip got this large, in */
     uint32_t             grown_y;       /* PSP pixels: they start with room for that */
@@ -1179,7 +1194,7 @@ typedef struct {
     uint32_t               bound_tex_min_alpha; /* of the texture geTexCacheResolve() found, 0 = not known */
     uint32_t               bound_tex_lookup;    /* ... or a target to be read through bound_palette: */
                                         /* GE_FVK_DEPTH, GE_FVK_INDEX, GE_FVK_INDEX16 or 0 */
-    int                    bound_tex_is_4444;   /* format behind GE_FVK_INDEX16: 4444, else 5650 */
+    uint32_t               bound_tex_fmt;       /* format behind GE_FVK_INDEX16: 5650, 5551 or 4444 */
     uint32_t               bound_tex_area[4];   /* its size in the target, then the target's, in pixels */
     SceGxmTexture          bound_palette;
     uint32_t               last_tex_tbp;
@@ -1263,6 +1278,7 @@ typedef struct {
     SceGxmTexture          dummy_tex;
     GeBlitVertex          *fs_blit_verts;
     uint16_t              *fs_blit_idx;
+    uint32_t              *alpha_palettes;  /* stencil to alpha, 256 entries for each of 5551, 4444 and 8888 */
 
     /* Downscale / readback scratch surface (480x272 stride 512 x 4 = 544 KiB) */
     SceUID                 readback_uid;
@@ -1498,19 +1514,21 @@ static inline void geL1FlushLocal(volatile uint32_t *l1_dirty)
  * The palette is 256 texels wide and point sampled: scaled so that the lowest index bit is one
  * texel, the bits below it need no cutting off and those above wrap around.
  */
-static inline void ge_lookup16_uniforms(uint32_t clut, int is_4444, float steps[4], float to_pal[4])
+static inline void ge_lookup16_uniforms(uint32_t clut, uint32_t fmt, float steps[4], float to_pal[4])
 {
-    float bit = 1.0f / (256.0f * (float)(1U << ((clut >> 2) & 0x1FU)));
+    int   is_4444 = (fmt == GE_PSM_4444);
+    int   is_5551 = (fmt == GE_PSM_5551);
+    float bit     = 1.0f / (256.0f * (float)(1U << ((clut >> 2) & 0x1FU)));
 
     /* Steps per channel, with a bit extra against rounding down */
     steps[0]  = is_4444 ? 255.0f / 16.0f : 255.0f / 8.0f;
-    steps[1]  = is_4444 ? 255.0f / 16.0f : 255.0f / 4.0f;
+    steps[1]  = is_4444 ? 255.0f / 16.0f : is_5551 ? 255.0f / 8.0f : 255.0f / 4.0f;
     steps[2]  = is_4444 ? 255.0f / 16.0f : 255.0f / 8.0f;
     steps[3]  = 1.0f / 32.0f;
 
     to_pal[0] = bit;
     to_pal[1] = bit * (is_4444 ? 16.0f : 32.0f);
-    to_pal[2] = bit * (is_4444 ? 256.0f : 2048.0f);
+    to_pal[2] = bit * (is_4444 ? 256.0f : is_5551 ? 1024.0f : 2048.0f);
     to_pal[3] = bit * 0.5f;
 }
 
@@ -1558,6 +1576,7 @@ void                    geShaderMgrTerm(GxmGeCtx *c);
 void        geVfbPrepareSelfRead(GxmGeCtx *c, const GeState *ge, const GeVertex *gpu_v,
                                  const uint16_t *draw_i, uint32_t i_count);
 const SceGxmTexture *geVfbTexture(const GxmGeCtx *c, const GeVfb *v);
+void geVfbFetchAlpha(GxmGeCtx *c, GeVfb *v);
 const SceGxmTexture *geVfbLookupPicture(GxmGeCtx *c, GeVfb *v, uint32_t w, uint32_t h, uint32_t clut,
                                         const uint32_t palette[256]);
 const GeRamCopy *geRamCopyUse(GxmGeCtx *c, uint32_t addr, uint32_t stride, uint32_t fmt, int as_texture);

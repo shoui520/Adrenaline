@@ -398,6 +398,7 @@ static GeDepthBuf *depth_pool_get(GxmGeCtx *c, uint32_t zbp_off, uint32_t w, uin
     d->in_use        = 1;
     d->zbp_off       = zbp_off;
     d->last_frame    = c->frame_no;
+    d->stencil_fb    = GE_EXTENT_ALL;
     d->w             = aw;
     d->h             = ah;
     d->z_clean_valid = 1;
@@ -689,6 +690,7 @@ typedef struct {
     float         part[4];
     float         steps[4];
     float         to_pal[4];
+    int           alpha_only;
 } GeLookupPass;
 
 /* Direct fullscreen blit on caller's thread (requires !c->in_scene; zero ring allocs!) */
@@ -730,7 +732,9 @@ static int blit_fs_submit(GxmGeCtx *c, GeRtEntry *dst_rt, SceGxmColorSurface *ds
                              SCE_GXM_STENCIL_OP_KEEP, 0, 0);
 
     sceGxmSetVertexProgram(c->gxm, c->sh.blit_vp);
-    sceGxmSetFragmentProgram(c->gxm, (lookup != NULL) ? c->sh.lookup_fp : c->sh.blit_fp);
+    sceGxmSetFragmentProgram(c->gxm, (lookup == NULL)     ? c->sh.blit_fp
+                                   : (lookup->alpha_only) ? c->sh.lookup_a_fp
+                                                          : c->sh.lookup_fp);
     sceGxmSetFragmentTexture(c->gxm, 0, src_tex);
     if (lookup != NULL) {
         void *buf = NULL;
@@ -1427,6 +1431,48 @@ GeVfb *geVfbFindTexture(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t w
     return v;
 }
 
+/*
+ * Target v is about to be read together with its alpha. If the newest alpha is in the stencil,
+ * copy it over: Dream Club marks its characters there, and leaves out every pixel without a mark
+ * when it puts them on the screen.
+ */
+void geVfbFetchAlpha(GxmGeCtx *c, GeVfb *v)
+{
+    if (v->alpha_state != GE_ALPHA_STENCIL || v->psp_fmt == GE_PSM_5650)
+        return;
+
+    GeDepthBuf *d = geDepthFind(c, v->alpha_zbp);
+    if (d == NULL || d->stencil_fb != v->vram_off || d->w < v->gxm_w || d->h < v->gxm_h)
+        return;
+    if (c->in_scene)
+        geVfbEndSceneSubmit(c);
+
+    SceGxmTexture stencil;
+    GeLookupPass  pass;
+    uint32_t      bytes = ge_align_up(d->w * d->h * (uint32_t)sizeof(float), SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT);
+    uint32_t     *pal   = c->alpha_palettes + 256U * (v->psp_fmt - GE_PSM_5551);
+
+    sceClibMemset(&pass, 0, sizeof(pass));
+    if (sceGxmTextureInitTiled(&stencil, (const uint8_t *)d->mem + bytes, SCE_GXM_TEXTURE_FORMAT_U8_RRRR,
+                               d->w, d->h, 1U) < 0 ||
+        sceGxmTextureInitLinear(&pass.palette, pal, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256U, 1U, 0U) < 0)
+        return;
+    sceGxmTextureSetMinFilter(&stencil, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(&stencil, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMinFilter(&pass.palette, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(&pass.palette, SCE_GXM_TEXTURE_FILTER_POINT);
+
+    pass.part[0]    = (float)v->gxm_w / (float)d->w;
+    pass.part[1]    = (float)v->gxm_h / (float)d->h;
+    pass.steps[0]   = 255.0f;
+    pass.steps[3]   = 1.0f / 32.0f;
+    pass.to_pal[0]  = 1.0f / 256.0f;
+    pass.to_pal[3]  = 0.5f / 256.0f;
+    pass.alpha_only = 1;
+    if (blit_fs_submit(c, v->rt_entry, &v->color_surf, v->gxm_w, v->gxm_h, &stencil, NULL, NULL, &pass))
+        v->alpha_state = GE_ALPHA_SAME;
+}
+
 /* ---- Draws That Sample Their Own Render Target ---- */
 
 /* Such effects are made of a few rectangles; reading more vertices back would be slow */
@@ -1643,7 +1689,7 @@ static int lookup_pic_make(GxmGeCtx *c, GeVfb *v, GeLookupPic *p)
 
     pass.part[0] = (float)p->w / (float)v->psp_w;
     pass.part[1] = (float)p->h / (float)v->psp_h;
-    ge_lookup16_uniforms(p->clut, v->psp_fmt == GE_PSM_4444, pass.steps, pass.to_pal);
+    ge_lookup16_uniforms(p->clut, v->psp_fmt, pass.steps, pass.to_pal);
     if (!blit_fs_submit(c, rt, &p->surf, gw, gh, &src, NULL, NULL, &pass))
         return 0;
 

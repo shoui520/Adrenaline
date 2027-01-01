@@ -481,6 +481,11 @@ int geShaderMgrInit(GxmGeCtx *c)
                                                     SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                                                     SCE_GXM_MULTISAMPLE_NONE,
                                                     NULL, p_blit_v, &sm->lookup_fp);
+    cbi.colorMask = SCE_GXM_COLOR_MASK_A;
+    err |= sceGxmShaderPatcherCreateFragmentProgram(sm->patcher, sm->lookup_f_id,
+                                                    SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                    SCE_GXM_MULTISAMPLE_NONE,
+                                                    &cbi, p_blit_v, &sm->lookup_a_fp);
     if (err < 0)
         return err;
 
@@ -539,6 +544,7 @@ void geShaderMgrTerm(GxmGeCtx *c)
     if (sm->blit_vp)        sceGxmShaderPatcherReleaseVertexProgram(sm->patcher, sm->blit_vp);
     if (sm->blit_fp)        sceGxmShaderPatcherReleaseFragmentProgram(sm->patcher, sm->blit_fp);
     if (sm->lookup_fp)      sceGxmShaderPatcherReleaseFragmentProgram(sm->patcher, sm->lookup_fp);
+    if (sm->lookup_a_fp)    sceGxmShaderPatcherReleaseFragmentProgram(sm->patcher, sm->lookup_a_fp);
 
     sceGxmShaderPatcherDestroy(sm->patcher);
     sm->patcher = NULL;
