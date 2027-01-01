@@ -72,6 +72,9 @@
 #define GE_TRIM_FRAMES          300     /* depth unused for longer is given back unasked */
 #define GE_IDLE_BUFFER_FRAMES   4U      /* unused for longer: given back when memory runs out */
 #define GE_MAX_RTS              24U
+#define GE_RT_SCENES            8U      /* unfinished scenes per target, GXM allows no more */
+#define GE_RT_SMALL_SIZE        512U    /* GXM wants as much memory for any smaller one */
+#define GE_RT_SMALLS            2U
 #define GE_MAX_BLEND_PROGS      256U    /* 32 sets x 8 ways */
 #define GE_TEX_SET_BITS         8U  /* GTA: Vice City Stories shows 480 textures at once */
 #define GE_TEX_SET_COUNT        (1U << GE_TEX_SET_BITS)
@@ -171,6 +174,8 @@ enum GeFragVarKind {
     GE_FVK_EXACT   = 10,    /* MODULATE in whole numbers, cut off like the PSP does */
     GE_FVK_INDEX16 = 11,    /* a whole 16-bit render target sampled through a palette */
     GE_FVK_EDGES   = 12,    /* GE_FVK_ABSDIFF of a picture that GE_FVK_INDEX looks up */
+    GE_FVK_ALPHA   = 13,    /* blue as alpha, see ge_alpha_as_blue() */
+    GE_FVK_ALPHA16 = 14,    /* the same for what GE_FVK_INDEX16 looks up */
 };
 
 #define GE_FVAR_KEY(kind, tex, repl, tcc, cd2, lvl, asc, ate) \
@@ -203,6 +208,7 @@ enum GeFragVarKind {
 /* Old textures make room for new ones region by region */
 #define GE_TEX_REGION_SIZE      (1024U * 1024U)
 #define GE_TEX_REGIONS          (GE_TEX_BLOCKS * (GE_TEX_BLOCK_SIZE / GE_TEX_REGION_SIZE))
+#define GE_TEX_FULL_FRAMES      30U     /* filling the pool again within this many: it is too small */
 
 /* 32-byte cache-line-aligned unified GPU vertex (exact Cortex-A9 WC burst; F16 normal unpacked in SGX HW) */
 typedef struct {
@@ -683,6 +689,10 @@ typedef struct {
 #define GE_TEX_SLICES           8U
 #define GE_TEX_SLICE_MAX        (256U * 1024U)
 
+/* A texture that stayed the same this long is only looked at every few frames */
+#define GE_TEX_STABLE_FRAMES    60U
+#define GE_TEX_STABLE_PERIOD    4U
+
 /* Lowest alpha of a texture: 255, or almost (1% off, but common in converted assets) */
 #define GE_TEX_SOLID            255U
 #define GE_TEX_NEARLY_SOLID     252U
@@ -703,6 +713,7 @@ typedef struct {
     uint32_t       last_val_frame;
     uint32_t       last_val_epoch;
     uint16_t       stable_frames;
+    uint16_t       next_slice;
     uint32_t       last_use;
 
     int            zero_copy;       /* points directly into mapped PSP CDRAM */
@@ -1184,6 +1195,8 @@ typedef struct {
     uint32_t               tex_region;      /* the one being filled */
     uint8_t                tex_region_empty[GE_TEX_REGIONS];
     uint32_t               tex_region_frame[GE_TEX_REGIONS];    /* frame_no + 1 when emptied, 0 = never used */
+    uint32_t               tex_wrap_frame;  /* frame_no + 1 when the pool was last full, 0 = never */
+    int                    tex_compact;     /* it fills up too often: keep palette textures as indices */
     GeTexEntry             tex_entries[GE_MAX_TEX_ENTRIES];
     uint32_t               tex_tags[GE_MAX_TEX_ENTRIES];    /* hash of what each entry is, to find it quickly */
     uint32_t               tex_lru;
@@ -1314,6 +1327,8 @@ typedef struct {
     GeLookupPic            lookup_pics[GE_LOOKUP_PICS];
     uint32_t               bind_ext_x;      /* next bind: drawn width / height in PSP pixels (~0 = all) */
     uint32_t               bind_ext_y;
+    int                    bind_alpha_view; /* next bind: blue goes to alpha, see ge_alpha_as_blue() */
+    int                    scene_alpha_view;
     uint32_t               scene_ext_x;     /* open scene: valid width / height in PSP pixels (~0 = all) */
     uint32_t               scene_ext_y;
     uint32_t               scene_splits;
@@ -1332,6 +1347,8 @@ typedef struct {
     SceGxmColorSurface     present_surf[GE_PRESENT_BUFS];
     SceGxmTexture          present_tex[GE_PRESENT_BUFS];
     GeRtEntry             *present_rt;
+    GeRtEntry             *small_rt[GE_RT_SMALLS];  /* shared by all scenes that fit, in turn */
+    uint32_t               small_rt_turn;
     volatile uint32_t     *present_notif[GE_PRESENT_BUFS];
     volatile uint32_t      present_sub_seq[GE_PRESENT_BUFS];
     uint32_t               present_next_seq;
@@ -1374,6 +1391,8 @@ typedef struct {
     uint32_t               vjob_vram_pages;     /* eDRAM pages read by in-flight Core 0/1 vertex workers */
     uint32_t               sub_vram_pages;      /* eDRAM pages read by in-flight Core 3 textures/CLUTs */
     uint32_t               vram_hot_pages;      /* dynamic pages copied without the sampled hash */
+    uint32_t               vram_read_pages[3];  /* dynamic pages this frame read, and the two before it */
+    uint32_t               vram_read_frame;
     uint32_t               vram_audit_tick;
     uint32_t               vram_audit_page;
     uint16_t               vram_dyn_idle[32];       /* unchanged forced copies in a row */
@@ -1507,6 +1526,37 @@ static inline void geL1FlushLocal(volatile uint32_t *l1_dirty)
     *l1_dirty = 0U;
 }
 
+/* The bits of a 16-bit pixel that are its alpha */
+static inline uint32_t ge_alpha_bits(uint32_t fmt)
+{
+    return (fmt == GE_PSM_4444) ? 0xF000U : (fmt == GE_PSM_5551) ? 0x8000U : 0U;
+}
+
+/*
+ * Is a 16-bit picture of format fmt looked up by nothing but its alpha? That takes a texture
+ * which gives alpha in place of blue.
+ */
+static inline int ge_lookup16_by_alpha(uint32_t clut, uint32_t fmt)
+{
+    uint32_t bits = (((clut >> 8) & 0xFFU) << ((clut >> 2) & 0x1FU)) & 0xFFFFU;
+
+    return bits != 0U && (bits & ~ge_alpha_bits(fmt)) == 0U;
+}
+
+/*
+ * The PSP can only write alpha through the stencil. Split/Second gets around that: it calls its
+ * 4444 picture a 5650 one and masks everything but the blue bits that share their place with
+ * alpha. Returns the format such a draw really is for, or 0.
+ */
+static inline uint32_t ge_alpha_as_blue(const GeState *ge)
+{
+    uint32_t mask = ge->regs[GE_CMD_PMSK1] & 0xF8FCF8U;
+
+    if ((ge->regs[GE_CMD_FPF] & 3U) != GE_PSM_5650)
+        return 0U;
+    return (mask == 0x08FCF8U) ? GE_PSM_4444 : (mask == 0x78FCF8U) ? GE_PSM_5551 : 0U;
+}
+
 /* Convert PSP 24-bit color (0x00BBGGRR) to float RGB (0..1) */
 /*
  * Uniforms that turn a pixel of a 16-bit picture into the coordinate of its palette entry.
@@ -1530,6 +1580,13 @@ static inline void ge_lookup16_uniforms(uint32_t clut, uint32_t fmt, float steps
     to_pal[1] = bit * (is_4444 ? 16.0f : 32.0f);
     to_pal[2] = bit * (is_4444 ? 256.0f : is_5551 ? 1024.0f : 2048.0f);
     to_pal[3] = bit * 0.5f;
+
+    if (ge_lookup16_by_alpha(clut, fmt)) {
+        steps[2]  = is_4444 ? 255.0f / 16.0f : 255.0f / 128.0f;
+        to_pal[0] = 0.0f;
+        to_pal[1] = 0.0f;
+        to_pal[2] = bit * (is_4444 ? 4096.0f : 32768.0f);
+    }
 }
 
 static inline void ge_rgb24_to_f3(uint32_t reg, float out[3])

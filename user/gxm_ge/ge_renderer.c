@@ -563,24 +563,30 @@ static void ge_set_native_clocks(GxmGeCtx *c, int boost)
 #define GE_VRAM_PAGE_SIZE   65536U
 #define GE_BOUNCE_TAIL      64U
 
-static int ge_page_equal(const uint8_t *a, const uint8_t *b)
+/*
+ * Bring a page up to date, writing only the lines that differ. Returns whether there were any.
+ * Both pages come from main memory: without the prefetches this took three times as long.
+ */
+static int ge_page_update(uint8_t *dst, const uint8_t *src)
 {
-    for (uint32_t i = 0; i < GE_VRAM_PAGE_SIZE; i += 64U) {
-        uint32x4_t d0 = veorq_u32(vld1q_u32((const uint32_t *)(a + i)),
-                                  vld1q_u32((const uint32_t *)(b + i)));
-        uint32x4_t d1 = veorq_u32(vld1q_u32((const uint32_t *)(a + i + 16U)),
-                                  vld1q_u32((const uint32_t *)(b + i + 16U)));
-        uint32x4_t d2 = veorq_u32(vld1q_u32((const uint32_t *)(a + i + 32U)),
-                                  vld1q_u32((const uint32_t *)(b + i + 32U)));
-        uint32x4_t d3 = veorq_u32(vld1q_u32((const uint32_t *)(a + i + 48U)),
-                                  vld1q_u32((const uint32_t *)(b + i + 48U)));
-        uint32x4_t d  = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
-        uint32x2_t r  = vorr_u32(vget_low_u32(d), vget_high_u32(d));
+    int changed = 0;
+    for (uint32_t i = 0; i < GE_VRAM_PAGE_SIZE; i += 32U) {
+        __builtin_prefetch(src + i + 128U, 0, 0);
+        __builtin_prefetch(dst + i + 128U, 0, 0);
 
-        if ((vget_lane_u32(r, 0) | vget_lane_u32(r, 1)) != 0U)
-            return 0;
+        uint32_t   *d  = (uint32_t *)(dst + i);
+        uint32x4_t  s0 = vld1q_u32((const uint32_t *)(src + i));
+        uint32x4_t  s1 = vld1q_u32((const uint32_t *)(src + i + 16U));
+        uint32x4_t  x  = vorrq_u32(veorq_u32(s0, vld1q_u32(d)), veorq_u32(s1, vld1q_u32(d + 4U)));
+        uint32x2_t  r  = vorr_u32(vget_low_u32(x), vget_high_u32(x));
+
+        if ((vget_lane_u32(r, 0) | vget_lane_u32(r, 1)) != 0U) {
+            vst1q_u32(d, s0);
+            vst1q_u32(d + 4U, s1);
+            changed = 1;
+        }
     }
-    return 1;
+    return changed;
 }
 
 static void ge_dyn_page_changed(GxmGeCtx *c, uint32_t p)
@@ -719,11 +725,11 @@ static void ge_shadow_refresh(GxmGeCtx *c, uint32_t pages)
         m &= m - 1U;
 
         if ((tracked & (1U << p)) != 0U) {
-            if (ge_page_equal(dst, src)) {
+            if (ge_page_update(dst, src))
+                ge_dyn_page_changed(c, p);
+            else
                 ge_dyn_page_unchanged(c, p);
-                continue;
-            }
-            ge_dyn_page_changed(c, p);
+            continue;
         }
         sceClibMemcpy(dst, src, GE_VRAM_PAGE_SIZE);
     }
@@ -811,6 +817,26 @@ static uint32_t ge_dyn_audit_page(GxmGeCtx *c, uint32_t cold)
     return 1U << p;
 }
 
+/*
+ * Which hot pages are worth fetching along with the ones needed now? Every request interrupts the
+ * PSP side, so it is best made for the whole frame, but Split/Second builds its menus in two
+ * buffers of two pages by turns: copying the idle one as well took 2 ms per frame.
+ */
+static uint32_t ge_hot_pages_due(GxmGeCtx *c, uint32_t need)
+{
+    uint32_t *read = c->vram_read_pages;
+    uint32_t  gone = c->frame_no - c->vram_read_frame;
+
+    for (; gone != 0U; gone = (gone > 3U) ? 2U : gone - 1U) {
+        read[2] = read[1];
+        read[1] = read[0];
+        read[0] = 0U;
+    }
+    c->vram_read_frame = c->frame_no;
+    read[0]           |= need;
+    return read[0] | read[2];
+}
+
 static int ge_request_pages(GxmGeCtx *c, uint32_t pages, int is_tex, uint32_t *copied_out)
 {
     uint32_t forced = pages & c->vram_hot_pages;
@@ -882,6 +908,8 @@ static const void *ge_psp_ptr_impl(GxmGeCtx *c, uint32_t psp_addr, uint32_t min_
                               ? missing
                               : (((c->vram_dynamic_pages | need_mask) & ~c->vram_xstart_pages)
                                  & ~c->vram_page_valid);
+            if (!is_tex)
+                req_mask &= missing | ~c->vram_hot_pages | ge_hot_pages_due(c, need_mask);
             if (req_mask != 0U) {
                 uint32_t copied = 0U;
                 if (!ge_request_pages(c, req_mask, is_tex, &copied)) {

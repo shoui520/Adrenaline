@@ -1457,6 +1457,11 @@ static int build_color_mask(const GeState *ge, uint8_t *cmask_out)
     uint32_t m_b    = (ge->regs[GE_CMD_PMSK1] >> 16) & 0xFFU;
     uint32_t m_a    = (ge->regs[GE_CMD_PMSK2] >>  0) & 0xFFU;
 
+    if (ge_alpha_as_blue(ge) != 0U) {
+        *cmask_out = SCE_GXM_COLOR_MASK_B;
+        return 1;
+    }
+
     if (fpf == GE_PSM_5650) {
         m_r &= 0xF8U; if (m_r == 0xF8U) m_r = 0xFFU;
         m_g &= 0xFCU; if (m_g == 0xFCU) m_g = 0xFFU;
@@ -1793,6 +1798,42 @@ static uint32_t select_frag_variant(enum GeFragProg fp_kind, int tex_en, uint32_
         break;
     }
     return GE_FVAR_NONE;
+}
+
+/*
+ * A program that writes blue to alpha and nothing else. NULL for blends that need the alpha of
+ * the source as well: there is only one alpha to put out.
+ */
+static SceGxmFragmentProgram *select_alpha_program(GxmGeCtx *c, const GeState *ge, uint32_t lookup, uint32_t *fvar)
+{
+    uint32_t tfunc  = ge->regs[GE_CMD_TFUNC];
+    uint32_t repl   = ((tfunc & 7U) == 3U) ? 1U : 0U;
+    int      blends = (ge->regs[GE_CMD_ABE] & 1U) != 0U;
+    int      adds   = (ge->regs[GE_CMD_ALPHA] & 0x7FFU) == 0x0A2U &&
+                      (ge->regs[GE_CMD_DFIX] & 0x00FFFFFFU) == 0x00FFFFFFU;
+    if ((blends && !adds) || (lookup != 0U && (lookup != GE_FVK_INDEX16 || blends)))
+        return NULL;
+
+    SceGxmBlendInfo bi;
+    sceClibMemset(&bi, 0, sizeof(bi));
+    bi.colorMask = SCE_GXM_COLOR_MASK_A;
+    if (blends) {
+        bi.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
+        bi.colorSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+        bi.colorDst  = SCE_GXM_BLEND_FACTOR_ONE;
+        bi.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
+        bi.alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+        bi.alphaDst  = SCE_GXM_BLEND_FACTOR_ONE;
+    }
+
+    uint32_t tcc = blends ? ((tfunc >> 8) & 1U) : 0U;
+    uint32_t var = (lookup != 0U) ? GE_FVAR_KEY(GE_FVK_ALPHA16, 1, repl, 0, 0, 0, 0, 0)
+                                  : GE_FVAR_KEY(GE_FVK_ALPHA, 1, repl, tcc, 0, 0, blends, 0);
+
+    SceGxmFragmentProgram *fp = geShaderMgrGetFragVariant(c, var, &bi);
+    if (fp != NULL)
+        *fvar = var;
+    return fp;
 }
 
 /*
@@ -2381,7 +2422,7 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
                                     float alpha_scale)
 {
     const GeFragVariant *v    = geShaderMgrFindVariant(c, var_key);
-    uint32_t             kind = GE_FVAR_KIND(var_key);
+    uint32_t             kind = (GE_FVAR_KIND(var_key) == GE_FVK_ALPHA16) ? GE_FVK_INDEX16 : GE_FVAR_KIND(var_key);
     int                  fix  = (kind == GE_FVK_FIX || kind == GE_FVK_TINT);
     int                  look = (kind == GE_FVK_DEPTH || kind == GE_FVK_INDEX ||
                                  kind == GE_FVK_INDEX16 || kind == GE_FVK_EDGES);
@@ -2486,7 +2527,7 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
         ge_rgb24_to_f3(ge->regs[(kind == GE_FVK_CTEST) ? GE_CMD_CREF : GE_CMD_PMSK1], fa);
         fa[3] = 0.0f;
         ge_uni_f4(fbuf, &v->fix_a, fa);
-    } else if (kind != GE_FVK_PLAIN) {
+    } else if (kind != GE_FVK_PLAIN && kind != GE_FVK_ALPHA) {
         float lo, hi, inv;
         compute_discard_fast_range(at_func, at_ref, &lo, &hi, &inv);
         float at[4] = { lo, 0.0f, 0.0f, 0.0f };
@@ -2891,11 +2932,17 @@ static void telem_record_batch(GxmGeCtx *c, const GeState *ge, uint32_t i_count,
 /*
  * Bound a 2D batch in PSP pixels for sceGxmBeginScene's valid region.
  * Reads the decoded vertices back from the uncached GPU ring, so vertex workers must
- * have finished this batch first.
+ * have finished this batch first. That is slow: for larger batches the scissor has to do.
  */
-static void compute_through_extent(GxmGeCtx *c, const GeVertex *gpu_v,
+static void compute_through_extent(GxmGeCtx *c, const GeState *ge, const GeVertex *gpu_v,
                                    const uint16_t *draw_i, uint32_t i_count)
 {
+    if (i_count > 96U) {
+        c->bind_ext_x = (ge->regs[GE_CMD_SCISSOR2] & 0x3FFU) + 1U;
+        c->bind_ext_y = ((ge->regs[GE_CMD_SCISSOR2] >> 10) & 0x3FFU) + 1U;
+        return;
+    }
+
     if (c->sub_exec_targets != NULL)
         geVjobDrainTarget(c, c->sub_exec_targets);
     else
@@ -3606,8 +3653,15 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
             return;
         }
     }
-    SceGxmFragmentProgram *fp = NULL;
-    if (fvar != GE_FVAR_NONE)
+    /* Blue that is meant for alpha: with a program that puts it there, or through another view */
+    uint32_t               alpha_fmt = use_hw ? ge_alpha_as_blue(ge) : 0U;
+    SceGxmFragmentProgram *fp        = NULL;
+    if (alpha_fmt != 0U && tex_en && !test_active && !split_2pass && !fge && !sep_spec && tmap != 1U &&
+        (tf_mode == 0U || tf_mode == 3U) && ((tfunc >> 16) & 1U) == 0U)
+        fp = select_alpha_program(c, ge, lookup, &fvar);
+    c->bind_alpha_view = (alpha_fmt != 0U && fp == NULL);
+
+    if (fp == NULL && fvar != GE_FVAR_NONE)
         fp = geShaderMgrGetFragVariant(c, fvar, (has_blend && use_hw) ? &bi : NULL);
     if (fp == NULL) {
         fvar = GE_FVAR_NONE;
@@ -3620,6 +3674,8 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         use_hw      = 0;
         has_discard = 0;
         pass_type   = 2U;
+        alpha_fmt   = 0U;
+        c->bind_alpha_view = 0;
     }
 
     /* Select specialized parallel-mode vertex program */
@@ -3703,9 +3759,9 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     int scene_is_full = (c->in_scene && c->cur_vfb != NULL &&
                          c->cur_vfb->vram_off == (fbp & PSP_VRAM_MASK) &&
                          c->scene_ext_x == GE_EXTENT_ALL && c->scene_ext_y == GE_EXTENT_ALL);
-    if (through && gxm_prim == SCE_GXM_PRIMITIVE_TRIANGLES && i_count <= 2048U &&
+    if (through && gxm_prim == SCE_GXM_PRIMITIVE_TRIANGLES &&
         !scene_is_full && !GE_DEBUG_NO_PARTIAL && !geVfbIsMainOff(c, fbp))
-        compute_through_extent(c, gpu_v, draw_i, i_count);
+        compute_through_extent(c, ge, gpu_v, draw_i, i_count);
 
     /*
      * Backdrop: drawn without depth test before anything wrote depth (sky, gradients). Put on
@@ -3719,7 +3775,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     }
 
     GE_DEBUG_MARK(BIND);
-    GeVfb *vfb = geVfbBindForDraw(c, fbp, fbw, psm, zbp, zbw, reg_w, reg_h,
+    GeVfb *vfb = geVfbBindForDraw(c, fbp, fbw, (alpha_fmt != 0U) ? alpha_fmt : psm, zbp, zbw, reg_w, reg_h,
                                   (zte || ste || backdrop) ? 1 : 0);
     if (!vfb)
         return;
@@ -3890,7 +3946,10 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         st_key[1] = 0U;
         st_key[2] = 0U;
     }
-    note_alpha_write(c, vfb, ge, ste, abe_en, psm);
+    if (alpha_fmt != 0U)
+        note_alpha_write(c, vfb, ge, 0, 0, alpha_fmt);
+    else
+        note_alpha_write(c, vfb, ge, ste, abe_en, psm);
 
     /* ---- Apply Only Changed GXM Pipeline States ---- */
     int sv = c->gxm_state_valid;
@@ -4624,16 +4683,26 @@ static void ge_submit_put_regs(GxmGeCtx *c, GeSubPkt *pkt, const GeState *ge)
     const uint32_t *now   = ge->regs;
     uint32_t       *sent  = c->sub_sent_regs;
     uint64_t        moved = 0ULL;
+    int             all   = !c->sub_sent_valid;
 
-    for (uint32_t i = 0; i < 64U; ++i) {
-        uint32x4_t a = vld1q_u32(now + i * 4U);
-        uint32x4_t d = veorq_u32(a, vld1q_u32(sent + i * 4U));
-        uint32x2_t m = vorr_u32(vget_low_u32(d), vget_high_u32(d));
-        if ((vget_lane_u32(m, 0) | vget_lane_u32(m, 1)) == 0U && c->sub_sent_valid)
+    /* Two cache lines per step, with the next ones on their way: most of this waits for memory */
+    for (uint32_t i = 0; i < 64U; i += 2U) {
+        __builtin_prefetch(now + i * 4U + 16U, 0, 0);
+        __builtin_prefetch(sent + i * 4U + 16U, 1, 0);
+
+        uint32x4_t a0 = vld1q_u32(now + i * 4U);
+        uint32x4_t a1 = vld1q_u32(now + i * 4U + 4U);
+        uint32x4_t d0 = veorq_u32(a0, vld1q_u32(sent + i * 4U));
+        uint32x4_t d1 = veorq_u32(a1, vld1q_u32(sent + i * 4U + 4U));
+        uint32x4_t d  = vorrq_u32(d0, d1);
+        uint32x2_t m  = vorr_u32(vget_low_u32(d), vget_high_u32(d));
+        if ((vget_lane_u32(m, 0) | vget_lane_u32(m, 1)) == 0U && !all)
             continue;
-        vst1q_u32(sent + i * 4U, a);
-        vst1q_u32(pkt->regs + i * 4U, a);
-        moved |= 1ULL << i;
+        vst1q_u32(sent + i * 4U, a0);
+        vst1q_u32(sent + i * 4U + 4U, a1);
+        vst1q_u32(pkt->regs + i * 4U, a0);
+        vst1q_u32(pkt->regs + i * 4U + 4U, a1);
+        moved |= 3ULL << i;
     }
     c->sub_sent_valid = 1;
     pkt->regs_sent    = moved;
@@ -9238,6 +9307,7 @@ static __attribute__((noinline)) const uint8_t *ge_prim_resolve_vram_src(
 
             if (__builtin_expect((c->vram_page_valid & pm) == pm, 1)) {
                 c->vram_dynamic_pages |= pm & ~c->vram_xstart_pages;
+                c->vram_read_pages[0] |= pm;
                 c->vjob_vram_pages    |= pm;
                 return c->vram_shadow + off;
             }
@@ -9854,6 +9924,7 @@ static __attribute__((noinline, optimize("no-tree-slp-vectorize"))) void handle_
                                          (c->vram_page_valid & pm) != pm, 0))
                         goto slow_fallback;
                     c->vram_dynamic_pages |= pm & ~c->vram_xstart_pages;
+                    c->vram_read_pages[0] |= pm;
                     c->vjob_vram_pages    |= pm;
                     src_ptr = c->vram_shadow + off;
                     vtf     = ge->cached_prim_strip_vtf & ~GE_VJOB_FLAG_SRC_RAM;
@@ -10124,6 +10195,7 @@ static __attribute__((noinline)) void handle_bbox(GxmGeCtx *c, uint32_t count)
                 geVramShadowCommitRange(c, off, off + vreq);
             if ((c->vram_page_valid & pm) == pm) {
                 c->vram_dynamic_pages |= pm & ~c->vram_xstart_pages;
+                c->vram_read_pages[0] |= pm;
                 vsrc     = c->vram_shadow + off;
                 max_vidx = max_vi + 1U;
             }
@@ -10849,6 +10921,7 @@ static __attribute__((noinline)) int ge_exec_refill_or_stall(
                     return -1;
             } else {
                 c->vram_dynamic_pages |= pmask & ~c->vram_xstart_pages;
+                c->vram_read_pages[0] |= pmask;
             }
             if (stall != 0U && stall > pc && (stall - pc) < page_rem)
                 page_rem = stall - pc;
@@ -11683,6 +11756,7 @@ static __attribute__((noinline)) void ge_exec_seek_slow(
         if (p != NULL || (c->vram_page_valid & pm) != 0U) {
             if (p == NULL) {
                 c->vram_dynamic_pages |= pm & ~c->vram_xstart_pages;
+                c->vram_read_pages[0] |= pm;
                 p = (const uint32_t *)(c->vram_shadow + off);
             }
             if (stall != 0U && stall > target_pc && (stall - target_pc) < page_rem)
@@ -11982,6 +12056,7 @@ static inline __attribute__((always_inline)) void ge_exec_loop_impl(
                 geParserFlushBatch(c);
             }
             GE_DEBUG_MARK2(2U);
+            __builtin_prefetch(cur_ptr + 16U, 0, 0);
             if (record_hist)
                 handle_prim_prof(c, arg, trace_only);
             else if (!trace_only)

@@ -97,13 +97,8 @@ static inline uint16_t psp_8888_to_4444(uint32_t c)
 
 static int reclaim_idle_buffer(GxmGeCtx *c);
 
-static GeRtEntry *rt_pool_get(GxmGeCtx *c, uint32_t w, uint32_t h)
+static GeRtEntry *rt_pool_add(GxmGeCtx *c, uint32_t w, uint32_t h)
 {
-    for (uint32_t i = 0; i < GE_MAX_RTS; ++i) {
-        if (c->rts[i].in_use && c->rts[i].w == w && c->rts[i].h == h)
-            return &c->rts[i];
-    }
-
     for (uint32_t i = 0; i < GE_MAX_RTS; ++i) {
         if (c->rts[i].in_use)
             continue;
@@ -112,7 +107,7 @@ static GeRtEntry *rt_pool_get(GxmGeCtx *c, uint32_t w, uint32_t h)
         sceClibMemset(&rp, 0, sizeof(rp));
         rp.width           = (uint16_t)w;
         rp.height          = (uint16_t)h;
-        rp.scenesPerFrame  = (w == GE_NATIVE_W && h == GE_NATIVE_H) ? 8 : 2;
+        rp.scenesPerFrame  = GE_RT_SCENES;
         rp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
         rp.driverMemBlock  = -1;
 
@@ -144,6 +139,45 @@ static GeRtEntry *rt_pool_get(GxmGeCtx *c, uint32_t w, uint32_t h)
     return NULL;
 }
 
+/* A render target for surfaces of w x h. It may be larger than that, see begin_scene() */
+static GeRtEntry *rt_pool_get(GxmGeCtx *c, uint32_t w, uint32_t h)
+{
+    /* Valid regions end at tile borders */
+    if (((w | h) & (SCE_GXM_TILE_SIZEX - 1U)) == 0U) {
+        if (w <= GE_RT_SMALL_SIZE && h <= GE_RT_SMALL_SIZE)
+            return c->small_rt[0];
+        if (w <= GE_NATIVE_W && h <= GE_NATIVE_H)
+            return c->present_rt;
+    }
+
+    for (uint32_t i = 0; i < GE_MAX_RTS; ++i) {
+        if (c->rts[i].in_use && c->rts[i].w == w && c->rts[i].h == h)
+            return &c->rts[i];
+    }
+    return rt_pool_add(c, w, h);
+}
+
+/*
+ * Start a scene on a surface of w x h, or just the region of it if that is not NULL.
+ *
+ * GXM blocks when a render target has too many unfinished scenes. Split/Second draws some 45
+ * small ones per frame, so those take turns on targets of their own.
+ */
+static int begin_scene(GxmGeCtx *c, const GeRtEntry *rt, SceGxmColorSurface *surf, SceGxmDepthStencilSurface *depth,
+                       uint32_t w, uint32_t h, const SceGxmValidRegion *region)
+{
+    SceGxmValidRegion area = { .xMax = w - 1U, .yMax = h - 1U };
+    if (region != NULL)
+        area = *region;
+
+    int whole = (area.xMax + 1U == rt->w && area.yMax + 1U == rt->h);
+    int small = (area.xMax < GE_RT_SMALL_SIZE && area.yMax < GE_RT_SMALL_SIZE);
+    if (rt == c->small_rt[0] || (small && !whole))
+        rt = c->small_rt[c->small_rt_turn++ % GE_RT_SMALLS];
+
+    return sceGxmBeginScene(c->gxm, 0, rt->rt, whole ? NULL : &area, NULL, NULL, surf, depth);
+}
+
 /* ---- Depth/Stencil Surface Pool ---- */
 
 GeDepthBuf *geDepthFind(GxmGeCtx *c, uint32_t zbp_off)
@@ -169,7 +203,7 @@ static int reclaim_idle_buffer(GxmGeCtx *c)
     /* Render targets no buffer uses any more, e.g. from windows that grew step by step */
     for (uint32_t i = 0; i < GE_MAX_RTS; ++i) {
         GeRtEntry *rt = &c->rts[i];
-        int        used = (rt == c->present_rt);
+        int        used = (rt == c->present_rt || rt == c->small_rt[0] || rt == c->small_rt[1]);
         for (uint32_t k = 0; k < GE_MAX_VFBS && !used; ++k)
             used = c->vfbs[k].in_use && c->vfbs[k].rt_entry == rt;
         if (!rt->in_use || used || rt == c->rt_keep)
@@ -706,7 +740,7 @@ static int blit_fs_submit(GxmGeCtx *c, GeRtEntry *dst_rt, SceGxmColorSurface *ds
     c->self.valid = 0;
 
     gxmGeSceneLock();
-    int err = sceGxmBeginScene(c->gxm, 0, dst_rt->rt, region, NULL, NULL, dst_surf, NULL);
+    int err = begin_scene(c, dst_rt, dst_surf, NULL, dst_w, dst_h, region);
     if (err < 0) {
         gxmGeSceneUnlock();
         return 0;
@@ -827,7 +861,7 @@ static int blit_rect_to_surface_ex(GxmGeCtx *c, GeRtEntry *dst_rt, SceGxmColorSu
     __asm__ volatile("dsb sy" ::: "memory");
 
     gxmGeSceneLock();
-    int err = sceGxmBeginScene(c->gxm, 0, dst_rt->rt, NULL, NULL, NULL, dst_surf, NULL);
+    int err = begin_scene(c, dst_rt, dst_surf, NULL, dst_w, dst_h, NULL);
     if (err < 0) {
         gxmGeSceneUnlock();
         static int s_blit_err = 0;
@@ -911,9 +945,14 @@ int geVfbInit(GxmGeCtx *c)
             *c->vfbs[i].notif_ptr = 0U;
     }
 
-    c->present_rt = rt_pool_get(c, GE_NATIVE_W, GE_NATIVE_H);
+    c->present_rt = rt_pool_add(c, GE_NATIVE_W, GE_NATIVE_H);
     if (!c->present_rt)
         return -1;
+    for (uint32_t i = 0; i < GE_RT_SMALLS; ++i) {
+        c->small_rt[i] = rt_pool_add(c, GE_RT_SMALL_SIZE, GE_RT_SMALL_SIZE);
+        if (!c->small_rt[i])
+            return -1;
+    }
 
     uint32_t pres_bytes = GE_NATIVE_STRIDE * GE_NATIVE_H * 4U;
 
@@ -1154,6 +1193,10 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     c->bind_ext_y  = GE_EXTENT_ALL;
     int covered    = (ext_x <= c->scene_ext_x && ext_y <= c->scene_ext_y);
 
+    int alpha_view     = c->bind_alpha_view;
+    int same_view      = (alpha_view == c->scene_alpha_view);
+    c->bind_alpha_view = 0;
+
     /*
      * A pass that outgrows its bounded scene reopens it. Its target remembers the size, so the
      * next frame starts with one scene that has room for all of it.
@@ -1168,7 +1211,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     }
 
     /* Ultra-fast leaf path (~98% of batches): already bound to matching VFB (& depth if needed) */
-    if (__builtin_expect(c->in_scene && c->cur_vfb != NULL && covered &&
+    if (__builtin_expect(c->in_scene && c->cur_vfb != NULL && covered && same_view &&
                          c->cur_vfb->vram_off == vram_off &&
                          (!need_depth || (c->cur_depth != NULL && c->cur_depth->zbp_off == z_off)) &&
                          ((stride == 512U && c->cur_vfb->psp_w == 480U && c->cur_vfb->psp_h == 272U &&
@@ -1212,7 +1255,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     }
 
     /* Second fast path after dimension clamping (e.g. reg_h == 276 clamped to 272) */
-    if (c->in_scene && c->cur_vfb && covered &&
+    if (c->in_scene && c->cur_vfb && covered && same_view &&
         c->cur_vfb->vram_off == vram_off &&
         c->cur_vfb->psp_w >= psp_w && c->cur_vfb->psp_h >= psp_h &&
         (!need_depth || (c->cur_depth != NULL && c->cur_depth->zbp_off == z_off))) {
@@ -1319,9 +1362,13 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
         }
     }
 
-    int err = sceGxmBeginScene(c->gxm, 0, v->rt_entry->rt,
-                               region_ptr, NULL, NULL,
-                               &v->color_surf, d ? &d->surf : NULL);
+    /* The same memory, with alpha where blue would be */
+    SceGxmColorSurface surf = v->color_surf;
+    if (alpha_view)
+        sceGxmColorSurfaceSetFormat(&surf, SCE_GXM_COLOR_FORMAT_U8U8U8U8_BGRA);
+    c->scene_alpha_view = alpha_view;
+
+    int err = begin_scene(c, v->rt_entry, &surf, d ? &d->surf : NULL, v->gxm_w, v->gxm_h, region_ptr);
     if (d && skip_zload)
         sceGxmDepthStencilSurfaceSetForceLoadMode(&d->surf, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     if (err < 0) {
@@ -1679,6 +1726,8 @@ static int lookup_pic_make(GxmGeCtx *c, GeVfb *v, GeLookupPic *p)
 
     GeLookupPass  pass;
     SceGxmTexture src = v->tex;
+    if (ge_lookup16_by_alpha(p->clut, v->psp_fmt))
+        sceGxmTextureSetFormat(&src, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_BGRA);
     sceClibMemset(&pass, 0, sizeof(pass));
     if (sceGxmTextureInitLinear(&pass.palette, pal, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256U, 1U, 0U) < 0)
         return 0;

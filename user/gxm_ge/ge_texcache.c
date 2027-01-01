@@ -162,7 +162,7 @@ static uint32_t tex_slice_hash(const uint8_t *data, uint32_t len, uint32_t slice
  * validates her font atlas for each of 41 lists. Swizzled textures known to change get all
  * slices at once; linear ones already have a much denser sample.
  */
-static int tex_content_same(const GeTexEntry *e, const uint8_t *data, uint32_t len,
+static int tex_content_same(GeTexEntry *e, const uint8_t *data, uint32_t len,
                             uint32_t eff_swz, uint32_t frame)
 {
     if (ge_tex_hash_for(data, len, eff_swz) != e->content_hash)
@@ -171,13 +171,28 @@ static int tex_content_same(const GeTexEntry *e, const uint8_t *data, uint32_t l
         return 1;
 
     int      whole = e->is_dynamic && eff_swz;
-    uint32_t first = whole ? 0U : (frame % GE_TEX_SLICES);
-    uint32_t count = whole ? GE_TEX_SLICES : 1U;
-    for (uint32_t i = first; i < first + count; ++i) {
-        if (tex_slice_hash(data, len, i) != e->slice_hash[i])
+    uint32_t count = whole ? GE_TEX_SLICES : (e->stable_frames >= GE_TEX_STABLE_FRAMES) ? 2U : 1U;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t slice = e->next_slice;
+        e->next_slice  = (uint16_t)((slice + 1U) % GE_TEX_SLICES);
+        if (tex_slice_hash(data, len, slice) != e->slice_hash[slice])
             return 0;
     }
     return 1;
+}
+
+/*
+ * Was a static texture checked recently enough? Looking at all 300 textures of Split/Second took
+ * 7 ms of every frame. The entry's place in the cache spreads the work over the frames.
+ */
+static int tex_checked_lately(const GxmGeCtx *c, const GeTexEntry *e)
+{
+    uint32_t age = c->frame_no - e->last_val_frame;
+
+    if (age == 0U)
+        return e->stable_frames >= 3U;
+    return e->stable_frames >= GE_TEX_STABLE_FRAMES && age < GE_TEX_STABLE_PERIOD &&
+           (c->frame_no + (uint32_t)(e - c->tex_entries)) % GE_TEX_STABLE_PERIOD != 0U;
 }
 
 static void tex_remember_content(GeTexEntry *e, const uint8_t *data, uint32_t len, uint32_t eff_swz)
@@ -504,8 +519,13 @@ static uint8_t *tex_pool_alloc(GxmGeCtx *c, uint32_t bytes, uint32_t *off_out)
     if (head / GE_TEX_BLOCK_SIZE != (head + bytes - 1U) / GE_TEX_BLOCK_SIZE)
         head = ge_align_up(head, GE_TEX_BLOCK_SIZE);
 
-    if (head + bytes > c->tex_pool_blocks * GE_TEX_BLOCK_SIZE)
-        head = 0U;
+    if (head + bytes > c->tex_pool_blocks * GE_TEX_BLOCK_SIZE) {
+        /* Split/Second shows more than fits at once: each frame had to decode all of it again */
+        if (c->tex_wrap_frame != 0U && c->frame_no + 1U - c->tex_wrap_frame < GE_TEX_FULL_FRAMES)
+            c->tex_compact = 1;
+        c->tex_wrap_frame = c->frame_no + 1U;
+        head              = 0U;
+    }
 
     uint32_t first = head / GE_TEX_REGION_SIZE;
     uint32_t last  = (head + bytes - 1U) / GE_TEX_REGION_SIZE;
@@ -515,6 +535,54 @@ static uint8_t *tex_pool_alloc(GxmGeCtx *c, uint32_t bytes, uint32_t *off_out)
     c->tex_pool_head = head + bytes;
     *off_out         = head;
     return c->tex_pool[head / GE_TEX_BLOCK_SIZE] + head % GE_TEX_BLOCK_SIZE;
+}
+
+/*
+ * Keep a T4 or T8 texture as it is, for the GPU to look up: a quarter to an eighth of the memory.
+ * Returns the lowest alpha of its palette, or -1 if there is no room.
+ */
+static int make_compact_texture(GxmGeCtx *c, GeState *ge, GeTexEntry *e, const uint8_t *src, uint32_t src_stride,
+                                uint32_t psm, uint32_t w, uint32_t h, int swizzled)
+{
+    uint32_t colours   = (psm == GE_PSM_T4) ? 16U : 256U;
+    uint32_t dst_row   = ge_align_up(w, 8U) >> ((psm == GE_PSM_T4) ? 1U : 0U);
+    uint32_t copy_row  = (psm == GE_PSM_T4) ? (w + 1U) >> 1 : w;
+    uint32_t pal_off   = ge_align_up(dst_row * h, SCE_GXM_PALETTE_ALIGNMENT);
+    uint32_t total     = pal_off + colours * (uint32_t)sizeof(uint32_t);
+    uint32_t pool_off  = 0U;
+    uint32_t min_alpha = 255U;
+
+    uint8_t *dst = tex_pool_alloc(c, total, &pool_off);
+    if (dst == NULL)
+        return -1;
+
+    if (swizzled) {
+        deswizzle_bytes(dst, dst_row, src, src_stride, copy_row, h, h);
+    } else {
+        for (uint32_t y = 0; y < h; ++y)
+            sceClibMemcpy(dst + y * dst_row, src + y * src_stride, copy_row);
+    }
+
+    uint32_t  reg   = ge->regs[GE_CMD_CLUT];
+    uint32_t  shift = (reg >> 2) & 0x1FU;
+    uint32_t  mask  = (reg >> 8) & 0xFFU;
+    uint32_t  start = ((reg >> 16) & 0x1FU) << 4;
+    uint32_t *pal   = (uint32_t *)(dst + pal_off);
+
+    geClutMaterialize(c, ge);
+    for (uint32_t i = 0; i < colours; ++i) {
+        uint32_t colour = clut_read_entry(ge, reg & 0x3U, ((i >> shift) & mask) | start);
+        pal[i] = colour;
+        if ((colour >> 24) < min_alpha)
+            min_alpha = colour >> 24;
+    }
+
+    SceGxmTextureFormat fmt = (psm == GE_PSM_T4) ? SCE_GXM_TEXTURE_FORMAT_P4_ABGR : SCE_GXM_TEXTURE_FORMAT_P8_ABGR;
+    if (sceGxmTextureInitLinear(&e->tex, dst, fmt, w, h, 0U) < 0 || sceGxmTextureSetPalette(&e->tex, pal) < 0)
+        return -1;
+    e->pool_off  = pool_off;
+    e->pool_size = total;
+    return (int)min_alpha;
 }
 
 /* ---- Apply PSP Sampler Modes (Filter & Wrap) ---- */
@@ -614,6 +682,8 @@ int geTexCacheInit(GxmGeCtx *c)
     c->tex_region     = GE_TEX_REGIONS;
     sceClibMemset(c->tex_region_empty, 1, sizeof(c->tex_region_empty));
     sceClibMemset(c->tex_region_frame, 0, sizeof(c->tex_region_frame));
+    c->tex_wrap_frame = 0U;
+    c->tex_compact    = 0;
     c->tex_lru        = 0;
     c->clut_lru       = 0;
     c->last_tex_valid = 0;
@@ -853,14 +923,21 @@ static int resolve_indexed16_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint
     if (v == NULL || !v->has_ever_drawn)
         return 0;
 
-    /* The alpha bits may be in the stencil, and nothing was seen to look at them here */
-    uint32_t clut = ge->regs[GE_CMD_CLUT];
-    uint32_t bits = ((clut >> 8) & 0xFFU) << ((clut >> 2) & 0x1FU);
-    uint32_t alpha = (v->psp_fmt == GE_PSM_4444) ? 0xF000U : (v->psp_fmt == GE_PSM_5551) ? 0x8000U : 0U;
-    if (v->psp_fmt == GE_PSM_8888 || (bits & alpha) != 0U)
+    if (v->psp_fmt == GE_PSM_8888)
         return 0;
 
-    if (w <= GE_LOOKUP_SIZE && h <= GE_LOOKUP_SIZE && w <= v->psp_w && h <= v->psp_h) {
+    /* Alpha alone works, but nothing was seen to look at it together with a colour */
+    uint32_t clut     = ge->regs[GE_CMD_CLUT];
+    uint32_t bits     = ((clut >> 8) & 0xFFU) << ((clut >> 2) & 0x1FU);
+    int      by_alpha = ge_lookup16_by_alpha(clut, v->psp_fmt);
+    if (by_alpha)
+        geVfbFetchAlpha(c, v);
+    else if ((bits & ge_alpha_bits(v->psp_fmt)) != 0U)
+        return 0;
+
+    /* To write alpha, a lookup while drawing is good enough and needs no scene of its own */
+    int to_alpha = by_alpha && ge_alpha_as_blue(ge) != 0U;
+    if (!to_alpha && w <= GE_LOOKUP_SIZE && h <= GE_LOOKUP_SIZE && w <= v->psp_w && h <= v->psp_h) {
         uint32_t pal[256];
         read_palette(c, ge, pal);
         const SceGxmTexture *pic = geVfbLookupPicture(c, v, w, h, clut, pal);
@@ -874,6 +951,8 @@ static int resolve_indexed16_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint
         return 0;
 
     *out_tex = *geVfbTexture(c, v);
+    if (by_alpha)
+        sceGxmTextureSetFormat(out_tex, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_BGRA);
     if (v->is_tiled)
         set_point_clamp(out_tex);
     else
@@ -1032,7 +1111,7 @@ void geTexCacheResolve(GxmGeCtx *c, GeState *ge, SceGxmTexture *out_tex,
                             (is_vram_tex && eff_swz) ||
                             (!le->is_dynamic &&
                              (le->last_val_epoch == cur_epoch ||
-                              (eff_swz && le->stable_frames >= 3U && le->last_val_frame == c->frame_no))));
+                              (eff_swz && tex_checked_lately(c, le)))));
         if (fgen_ok) {
             le->flush_gen    = ge->tex_flush_gen;
             c->last_tex_fgen = ge->tex_flush_gen;
@@ -1118,7 +1197,7 @@ search_ways:
             } else if (!vram_pages_dirty && !is_vram_tex && !ram_lin_recheck &&
                        (!e->is_dynamic || (eff_swz && e->last_val_epoch == cur_epoch)) &&
                        (e->last_val_epoch == cur_epoch ||
-                        (eff_swz && e->stable_frames >= 3U && e->last_val_frame == c->frame_no))) {
+                        (eff_swz && tex_checked_lately(c, e)))) {
                 e->flush_gen = ge->tex_flush_gen;
                 hit = e;
                 break;
@@ -1334,6 +1413,10 @@ search_ways:
             e->pool_off  = pool_off;
             e->pool_size = total;
         }
+    } else if ((psm == GE_PSM_T8 || psm == GE_PSM_T4) && c->tex_compact && tbw != 0U && copy_h >= h && valid_w >= w) {
+        int lowest = make_compact_texture(c, ge, e, dec_src, src_stride, psm, w, h, eff_swz != 0U);
+        init_rc    = (lowest >= 0) ? 0 : -1;
+        min_a      = (lowest >= 0) ? (uint32_t)lowest : 0U;
     } else if (psm == GE_PSM_T8 || psm == GE_PSM_T4) {
         uint32_t cfmt     = ge->regs[GE_CMD_CLUT] & 0x3U;
         int      is_32    = (cfmt == GE_PSM_8888);

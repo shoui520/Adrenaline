@@ -89,6 +89,10 @@ def frag_variants():
         for tcc in range(2):
             add(11, 1, repl, tcc, 0, 0, 0, 0)
         add(12, 1, repl, 0, 0, 0, 0, 0)
+        add(13, 1, repl, 0, 0, 0, 0, 0)
+        for tcc in range(2):
+            add(13, 1, repl, tcc, 0, 0, 1, 0)
+        add(14, 1, repl, 0, 0, 0, 0, 0)
     return out
 
 
