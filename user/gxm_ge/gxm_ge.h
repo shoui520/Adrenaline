@@ -48,6 +48,9 @@ int  gxmGeInit(void);
 void gxmGeTerm(void);
 
 void    gxmGeSetMode(uint8_t mode);
+
+/* The emulator's thread for the PSP's sound effects, see ge_share_sound_core() */
+void    gxmGeSetSoundThread(SceUID thid, int affinity);
 uint8_t gxmGeGetMode(void);
 
 /*

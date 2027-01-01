@@ -572,10 +572,16 @@ static SceUID sceKernelCreateThreadPatched(
         entry = (SceKernelThreadEntry)ScePspemuRemoteMsfs;
     }
 
-    return TAI_CONTINUE(
+    SceUID thid = TAI_CONTINUE(
         SceUID, sceKernelCreateThreadRef, name, entry, initPriority, stackSize, attr,
         cpuAffinityMask, option
     );
+
+    if (strcmp(name, "ScePspemuRemoteSas2") == 0) {
+        gxmGeSetSoundThread(thid, cpuAffinityMask);
+    }
+
+    return thid;
 }
 
 static int ScePspemuGetParamPatched(

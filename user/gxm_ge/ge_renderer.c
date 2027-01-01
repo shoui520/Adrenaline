@@ -495,6 +495,28 @@ static void ge_run_silicon_bench(GxmGeCtx *c, int rc_a, int rc_b, int rc_g, int 
     ge_boot_log("[gxm_ge] BENCH: %s\n", c->bench_line);
 }
 
+static SceUID s_sound_thid     = -1;
+static int    s_sound_affinity = 0;
+
+void gxmGeSetSoundThread(SceUID thid, int affinity)
+{
+    s_sound_thid     = thid;
+    s_sound_affinity = affinity;
+}
+
+/*
+ * The emulator mixes the PSP's sound effects on Core 2, above the priority of our parser. In
+ * Gran Turismo that is a third of the core, all the time. While the renderer runs, the mixer may
+ * use any core: it then goes where the least important thread is running.
+ */
+static void ge_share_sound_core(int share)
+{
+    if (s_sound_thid < 0)
+        return;
+    sceKernelChangeThreadCpuAffinityMask(s_sound_thid,
+                                         share ? SCE_KERNEL_CPU_MASK_USER_ALL : s_sound_affinity);
+}
+
 static void ge_set_native_clocks(GxmGeCtx *c, int boost)
 {
     if (boost) {
@@ -509,6 +531,7 @@ static void ge_set_native_clocks(GxmGeCtx *c, int boost)
         }
         if (!c->clocks_boosted) {
             c->clocks_boosted = 1;
+            ge_share_sound_core(1);
             ge_boot_log("[gxm_ge] clocks boosted: ARM=%d GPU=%d BUS=%d XBAR=%d MHz\n",
                         scePowerGetArmClockFrequency(),
                         scePowerGetGpuClockFrequency(),
@@ -520,6 +543,7 @@ static void ge_set_native_clocks(GxmGeCtx *c, int boost)
     } else if (c->clocks_boosted) {
         scePowerSetGpuClockFrequency(41);
         c->clocks_boosted = 0;
+        ge_share_sound_core(0);
     }
 }
 
