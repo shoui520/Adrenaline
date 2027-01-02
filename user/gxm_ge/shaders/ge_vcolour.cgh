@@ -1,0 +1,63 @@
+/*
+    Adrenaline
+    Copyright (C) 2026 shoui520
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+/*
+ * Colours of vertices. COLFMT is set for those which the GPU fetches straight from PSP memory (see
+ * GeRawColour in ge_internal.h). 16-bit ones arrive as one whole number, red in the lowest bits.
+ *
+ *   COLFMT  0 = RGBA 8888, or none at all
+ *           1 = 565
+ *           2 = 5551
+ *           3 = 4444
+ */
+#ifdef COLFMT
+
+/* Without any light, all there is to lighting is the ambient colour and a constant */
+uniform float4 uColourScale;
+uniform float4 uColourBias;
+
+  #if COLFMT == 1
+    #define GE_COLOUR_STEPS  float4(32.0f, 64.0f, 32.0f, 2.0f)
+    #define GE_COLOUR_SHIFT  float4(1.0f, 1.0f / 32.0f, 1.0f / 2048.0f, 0.0f)
+  #elif COLFMT == 2
+    #define GE_COLOUR_STEPS  float4(32.0f, 32.0f, 32.0f, 2.0f)
+    #define GE_COLOUR_SHIFT  float4(1.0f, 1.0f / 32.0f, 1.0f / 1024.0f, 1.0f / 32768.0f)
+  #elif COLFMT == 3
+    #define GE_COLOUR_STEPS  float4(16.0f, 16.0f, 16.0f, 16.0f)
+    #define GE_COLOUR_SHIFT  float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f)
+  #endif
+
+static float4 vertex_colour(float4 c)
+{
+  #if COLFMT != 0
+    c = frac(floor(c.xxxx * GE_COLOUR_SHIFT) / GE_COLOUR_STEPS) * (GE_COLOUR_STEPS / (GE_COLOUR_STEPS - 1.0f));
+  #endif
+  #if COLFMT == 1
+    c.a = 1.0f;
+  #endif
+    return min(c * uColourScale + uColourBias, 1.0f);
+}
+
+#else
+
+static float4 vertex_colour(float4 c)
+{
+    return c;
+}
+
+#endif

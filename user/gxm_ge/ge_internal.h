@@ -69,6 +69,7 @@
 #define GE_MAX_CALL_DEPTH       32U
 #define GE_MAX_VFBS             24U
 #define GE_MAX_DEPTH_BUFS       8U
+#define GE_MAX_SHEETS           8U      /* targets holding several pictures, see geVfbTexture() */
 #define GE_TRIM_FRAMES          300     /* depth unused for longer is given back unasked */
 #define GE_IDLE_BUFFER_FRAMES   4U      /* unused for longer: given back when memory runs out */
 #define GE_MAX_RTS              24U
@@ -82,12 +83,14 @@
 #define GE_MAX_TEX_ENTRIES      (GE_TEX_SET_COUNT * GE_TEX_SET_WAYS)
 #define GE_MAX_CLUT_ENTRIES     128U
 #define GE_SINGLE_FB_US         200000ULL   /* no flip for this long: single screen buffer */
+#define GE_NO_FLIPS_US          2000000ULL  /* ... for sure: even a slow game with two would have flipped */
 #define GE_PRESENT_BUFS         4U      /* on screen, about to be, finished, being drawn */
 #define GE_RING_BUFS            2U      /* Double-buffered geometry rings */
 
 /* Consecutive same-state primitive batching limits */
 #define GE_BATCH_MAX_VERTS      4096U
 #define GE_BATCH_MAX_IDXS       12288U
+#define GE_STRIP_PIECE          4096U   /* indices of a strip that fill a batch: 4094 triangles */
 
 /* Quad/Tri-core lockless SPSC vertex-decode workers + async Core 3 GXM submit thread */
 #define GE_VJOB_WORKERS         3U      /* Max vertex workers (2 when Core 3 runs GXM submit, 2 on stock 3-core) */
@@ -97,6 +100,8 @@
 #define GE_SUB_RING_CAP         512U    /* power of 2; a 500 draw frame must fit, or the parser stalls */
 #define GE_SUB_RING_MASK        (GE_SUB_RING_CAP - 1U)
 
+#define GE_VJOB_FLAG_WIDE       (1U << 11)  /* 16-bit indices, only for jobs with many bones */
+#define GE_VJOB_FLAG_GATHER     (1U << 21)  /* likewise. VTYPE has nothing in this bit */
 #define GE_VJOB_FLAG_FLIP       (1U << 12)  /* swap the winding. Jobs keep no index format in VTYPE bits 11..12 */
 #define GE_VJOB_FLAG_REV_NRM    (1U << 24)
 #define GE_VJOB_FLAG_NEED_NRM   (1U << 25)
@@ -143,9 +148,19 @@ typedef struct {
     float x0, y0, x1, y1;
 } GeRectF;
 
+#define GE_ALLOC_RETRY_FRAMES   30U
+#define GE_KEEP_USER_MEMORY     (12U * 1024U * 1024U)   /* for the menu and the emulator itself */
+
+#define GE_SELF_DIRTY   4U
+#define GE_REFILLS_AT_ONCE   32U     /* steps of its lists a frame may take without delay, */
+#define GE_REFILL_SPACING_US 500U    /* and the time between all others */
+#define GE_WIDE_FRAMES       300U    /* how long a screen buffer stays wider than the screen after that */
+#define GE_STEP_GUARD   0.03f   /* keeps whole colour steps from being rounded down */
+
 typedef struct {
     SceUID             uid;
     void              *mem;
+    uint32_t           bytes;       /* room in mem: that for the largest target so far */
     uint32_t           gxm_w;
     uint32_t           gxm_h;
     SceGxmColorSurface surf;
@@ -155,9 +170,27 @@ typedef struct {
     uint32_t           have_y;
     int                valid;
     int                active;      /* the current draw reads the copy */
+    int                apart;       /* it reads the target itself, from other tiles than it writes */
+    uint32_t           aparts;      /* such draws in a row: several in one effect are worth a copy */
     uint32_t           last_frame;
-    GeRectF            dirty;       /* written to the target since */
+    GeRectF            dirty[GE_SELF_DIRTY];    /* written to the target since */
+    uint32_t           dirty_cnt;
 } GeSelfCopy;
+
+/*
+ * Pictures the game fills again and again with another piece of the screen, to draw that right
+ * back to where it was with other colours. Such a piece is not copied: the draw finds it in the
+ * GeSelfCopy of the screen. The picture only gets its contents when something else looks at it.
+ */
+#define GE_RESTORE_PIECE    1000    /* GeVfb.needs_restore_slot: the contents are still there */
+
+typedef struct {
+    uint32_t screen;        /* vram_off */
+    uint32_t picture;       /* vram_off */
+    uint32_t x, y, w, h;    /* where it is, in PSP pixels */
+    uint32_t frame;         /* frame_no of the last copy */
+    int      active;        /* the current draw reads it */
+} GeScreenPiece;
 
 /* Per-state fragment variants of ge_f_var.cg (compiled by compile_shaders.py) */
 enum GeFragVarKind {
@@ -176,6 +209,7 @@ enum GeFragVarKind {
     GE_FVK_EDGES   = 12,    /* GE_FVK_ABSDIFF of a picture that GE_FVK_INDEX looks up */
     GE_FVK_ALPHA   = 13,    /* blue as alpha, see ge_alpha_as_blue() */
     GE_FVK_ALPHA16 = 14,    /* the same for what GE_FVK_INDEX16 looks up */
+    GE_FVK_STEPS   = 15,    /* blend into a 16-bit target, cut off like the PSP does */
 };
 
 #define GE_FVAR_KEY(kind, tex, repl, tcc, cd2, lvl, asc, ate) \
@@ -183,9 +217,17 @@ enum GeFragVarKind {
      ((uint32_t)(tcc) << 5) | ((uint32_t)(cd2) << 6) | ((uint32_t)(lvl) << 7) | \
      ((uint32_t)(asc) << 9) | ((uint32_t)(ate) << 10))
 #define GE_FVAR_KIND(key)       (((key) & 7U) | ((((key) >> 11) & 1U) << 3))
-#define GE_FVAR_KEY_COUNT       4096U
-#define GE_FVAR_MAX             192U
+#define GE_FVAR_PROJ            (1U << 12)  /* goes with the key: projected texture coordinates */
+#define GE_FVAR_ADD             (1U << 13)  /* likewise: the texture is added to the colour */
+#define GE_FVAR_MIX             GE_FVAR_ADD /* the same bit, for GE_FVK_STEPS: blend SRC_ALPHA / 1 - SRC_ALPHA */
+#define GE_FVAR_KEY_COUNT       16384U
+#define GE_FVAR_MAX             512U
 #define GE_FVAR_NONE            0xFFFFFFFFU
+
+/* Solid draws behind see-through ones get a scene of their own from this many indices on */
+#define GE_KICK_DRAWS           128U    /* draws the GPU gets at once at most */
+#define GE_LATE_RUNS            64U
+#define GE_LATE_MIN_IDXS        3000U
 
 #define GE_EXTENT_ALL           0xFFFFFFFFU
 
@@ -197,7 +239,7 @@ enum GeFragVarKind {
 #define GE_VP_CLIP_VARS         (GE_VP_LIT_TG_VARS + 1U)
 
 /* Dynamic double-buffered geometry rings (2 x (3 MiB verts + 1 MiB indices)) */
-#define GE_VTX_RING_SIZE        (3U * 1024U * 1024U)
+#define GE_VTX_RING_SIZE        (3U * 1024U * 1024U)    /* one per frame, see geEnsureRingSpace() */
 #define GE_IDX_RING_SIZE        (1U * 1024U * 1024U)
 
 /* Texture cache LPDDR slab (16 MiB in USER_RW_UNCACHE, mapped to SGX) */
@@ -417,6 +459,8 @@ typedef struct {
     GeUniSlot light_amb;
     GeUniSlot light_diff;
     GeUniSlot light_spec;
+    GeUniSlot colour_scale;
+    GeUniSlot colour_bias;
 } GeVertUniforms;
 
 /* Uniform slots for each fragment program */
@@ -451,37 +495,59 @@ typedef struct {
     GeUniSlot             alpha_mask;
     GeUniSlot             fix_a;
     GeUniSlot             fix_b;
+    GeUniSlot             step;
+    GeUniSlot             top;
 } GeFragVariant;
 
 /* All compiled/patched shader objects and cached uniform parameter handles */
 /*
- * Vertex layouts the GPU can fetch straight from PSP memory. Used for unlit 3D geometry which
- * stays unchanged for a few frames, like the levels of Crisis Core.
+ * Vertices the GPU can fetch straight from PSP memory: unlit 3D geometry (or lit by nothing but
+ * ambient light) which stays unchanged for a few frames, like the levels of most games.
  */
-#define GE_RAW_FORMATS          4U
-#define GE_RAW_SEEN_SLOTS       1024U
+#define GE_RAW_FORMATS          16U
+#define GE_RAW_SEEN_SLOTS       4096U
 #define GE_RAW_MIN_VERTS        64U
 #define GE_RAW_MIN_FRAMES       4U
+#define GE_RAW_SOLID_FRAMES     32U
+
+/* mirrors COLFMT in shaders/ge_vcolour.cgh */
+enum GeRawColour {
+    GE_RAW_COL_8888,    /* or none */
+    GE_RAW_COL_565,
+    GE_RAW_COL_5551,
+    GE_RAW_COL_4444,
+    GE_RAW_COLOURS
+};
 
 typedef struct {
     uint32_t vtype;
     uint8_t  stride;
+    uint8_t  uv_fmt;    /* as in VTYPE: 0 = none, 1 = 8 bits, 2 = 16 bits, 3 = float */
+    uint8_t  pos_fmt;
+    uint8_t  col_fmt;   /* GeRawColour */
+    uint8_t  off_uv;
     uint8_t  off_col;
     uint8_t  off_pos;
-    uint8_t  uv_u16;    /* else two floats, always at offset 0 */
-    uint8_t  pos_s16;   /* else three floats */
 } GeRawFormat;
 
-/* One vertex array: how long has it looked the same? */
+/* What else a draw from PSP memory needs */
+typedef struct {
+    uint32_t format;    /* raw_formats[] index + 1, 0 = the vertices are GeVertex */
+    uint32_t scale;     /* vertex colour * scale + bias, both RGBA 8888 */
+    uint32_t bias;
+    float    uv[4];     /* scale and offset of the texture coordinates */
+} GeRawDraw;
+
+/* One vertex array: how long has it looked the same, and can one see through it? */
 typedef struct {
     uint32_t vaddr;
     uint32_t vcount;
     uint32_t hash;
     uint32_t last_frame;
     uint32_t frames;
+    uint32_t solid_until;   /* frame to look at the alpha of all vertices again */
+    uint32_t solid;
 } GeRawSeen;
-
-extern const GeRawFormat g_ge_raw_formats[GE_RAW_FORMATS];
 
 typedef struct {
     SceGxmShaderPatcher    *patcher;
@@ -533,13 +599,15 @@ typedef struct {
     GeVertUniforms          lit_tg_vu[GE_VP_LIT_TG_VARS];
     SceGxmShaderPatcherId   clip_id[GE_VP_CLIP_VARS];   /* created on first use */
     SceGxmVertexProgram    *clip_vp[GE_VP_CLIP_VARS];
-    SceGxmVertexProgram    *raw_vp[GE_RAW_FORMATS];                     /* 3D unlit, PSP vertices */
-    SceGxmVertexProgram    *raw_clip_vp[GE_RAW_FORMATS][GE_VP_CLIP_VARS];
+    SceGxmShaderPatcherId   raw_id[2][GE_RAW_COLOURS];  /* second: with exact scissor planes */
+    GeVertUniforms          raw_vu[2][GE_RAW_COLOURS];
+    SceGxmVertexProgram    *raw_vp[2][GE_RAW_FORMATS];  /* created on first use */
+    uint32_t                raw_failed;                 /* one bit per format */
     GeVertUniforms          clip_vu[GE_VP_CLIP_VARS];
     uint32_t                clip_failed;
 
     /* Fragment variants: key -> (slot + 1), 0 when that combination was not compiled */
-    uint8_t                 fvar_slot[GE_FVAR_KEY_COUNT];
+    uint16_t                fvar_slot[GE_FVAR_KEY_COUNT];
     GeFragVariant           fvar[GE_FVAR_MAX];
     const SceGxmProgramParameter *c_screen;
 } GeShaderMgr;
@@ -880,7 +948,11 @@ typedef struct __attribute__((aligned(64))) {
 
 _Static_assert(sizeof(GeVjob) == 64U, "GeVjob must be 64 bytes");
 
-/* Where an indexed job finds its indices. Takes the place of the last four bones */
+/*
+ * Where an indexed job finds its indices. Takes the place of the last four bones. With more bones
+ * than that, .src is in GeVjob.def_col (such a job needs a vertex colour), .first in .add_idxs,
+ * and GE_VJOB_FLAG_WIDE and GE_VJOB_FLAG_GATHER stand for the rest.
+ */
 #define GE_VJOB_INDEXED_BONES   4U
 
 /* Morph weights of a job without bones, stored in their place */
@@ -892,11 +964,41 @@ _Static_assert(sizeof(GeVjob) == 64U, "GeVjob must be 64 bytes");
 typedef struct {
     const uint8_t *src;
     uint16_t       first;   /* lowest index: the vertex GeVjob.src points at */
-    uint8_t        wide;    /* 16-bit indices */
+    uint8_t        wide;    /* 16-bit indices, or GE_VJOB_RUN or GE_VJOB_PATCH */
     uint8_t        gather;  /* 0, or the vertex size: collect the scattered vertices first */
 } GeVjobIndices;
 
 _Static_assert(sizeof(GeVjobIndices) == 8U, "GeVjobIndices must fit four bone slots");
+
+/*
+ * PRIM commands that follow each other directly share all state, and their vertices form one array.
+ * Up to this many vertices become a single job. Then GeVjobIndices.src points at the commands, and
+ * .first is their number.
+ */
+#define GE_VJOB_RUN             2U
+#define GE_RUN_MAX_VERTS        512U
+#define GE_VRAM_PAGE_SIZE       65536U
+
+typedef struct {
+    const uint32_t *cmds;
+    const uint8_t  *vertices;
+    uint32_t        src_ram;    /* GE_VJOB_FLAG_SRC_RAM, or 0 for a copy of eDRAM */
+    uint32_t        prims;
+    uint32_t        verts;
+    uint32_t        idxs;
+    uint32_t        patch;      /* GE_PATCH_KEY() if this is a curved surface instead */
+} GePrimRun;
+
+/*
+ * A Bezier surface. GeVjobIndices.src holds this key: number of control points and of pieces per
+ * patch, in both directions.
+ */
+#define GE_VJOB_PATCH           3U
+#define GE_PATCH_MAX_POINTS     256U
+#define GE_PATCH_MAX_PIECES     16U
+#define GE_PATCH_MAX_VERTS      1024U   /* per job: small enough for the workers to share the work */
+#define GE_PATCH_KEY(ucnt, vcnt, udiv, vdiv) \
+    ((uint32_t)(ucnt) | ((uint32_t)(vcnt) << 8) | ((uint32_t)(udiv) << 16) | ((uint32_t)(vdiv) << 24))
 
 /* Compact 128-byte (power-of-2!) per-worker SPSC queue (zero cross-worker cache-line sharing) */
 typedef struct __attribute__((aligned(32))) {
@@ -952,8 +1054,7 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t             clut_val_epoch;
     uint32_t             clut_vram_epoch;
     uint32_t             vjob_target[GE_VJOB_WORKERS];
-    uint32_t             raw;           /* as batch_raw */
-    float                raw_uv[4];
+    GeRawDraw            raw;           /* as batch_raw */
     uint32_t             mtx_copied;
     uint64_t             regs_sent;     /* bit n: regs[4n] to regs[4n + 3] changed since the last packet */
     uint32_t             regs[256];
@@ -1008,6 +1109,19 @@ typedef struct {
     const uint8_t *ptr;         /* live PSP RAM mirror (zero-copy) or xstart_slab copy */
 } GeXstartOv;
 
+/*
+ * Where a block in video memory was copied from in this frame. Unlike GeXstartOv this outlives the
+ * copy itself: the GPU can read vertices there without anybody converting them, see handle_prim_raw().
+ */
+#define GE_STREAM_BLOCKS        32U
+
+typedef struct {
+    uint32_t off;
+    uint32_t end;
+    uint32_t ram;       /* PSP address of the original */
+    uint32_t frame;     /* frame_no + 1, or 0 */
+} GeStreamBlock;
+
 typedef struct {
     uint32_t vp_kind;
     uint32_t flags_a;
@@ -1022,6 +1136,8 @@ typedef struct {
     uint32_t mtx_gen;
     uint32_t reg_gen;
     uint32_t clip[6];
+    uint32_t colour[2];
+    uint32_t widen[4];
 } GeVertUniKey;
 
 typedef struct {
@@ -1041,6 +1157,7 @@ typedef struct {
     /* ---- Ultra-hot DL & handle_prim fields (offset 0..144: single [c, #imm] addressing!) ---- */
     volatile int           running;
     uint8_t               *vtx_pool;        /* active ring pointer = vtx_pool_buf[ring_idx] */
+    int                    ring_spilled;    /* this frame went on in the other buffer */
     uint8_t               *idx_pool;        /* active ring pointer = idx_pool_buf[ring_idx] */
     int                    ram_cached_ok;
     uint32_t               ram_cached_base;
@@ -1053,6 +1170,8 @@ typedef struct {
     const uint8_t         *xov_fast_ptr;
     uint32_t               xstart_ov_pages;     /* 64 KiB eDRAM pages with uncommitted overlays */
     uint32_t               xstart_ov_cnt;
+    GeStreamBlock          streams[GE_STREAM_BLOCKS];
+    uint32_t               stream_next;
     uint32_t               mem_epoch;
     int                    batch_active;
     uint32_t               prim_fast_ok;        /* 1 when all hot TRIANGLE_STRIP RAM/batch invariants hold */
@@ -1061,9 +1180,11 @@ typedef struct {
     int                    batch_through;
     int                    batch_has_vcol;
     int                    batch_has_valpha;
-    uint32_t               batch_raw;           /* GE_RAW_FORMATS table index + 1: the GPU reads PSP vertices */
+    GeRawDraw              batch_raw;           /* the GPU reads PSP vertices */
+    uint32_t               batch_solid_cnt;     /* that many vertices, from the first on, have full alpha */
     const uint8_t         *batch_raw_src;       /* index 0 of a raw batch */
-    float                  batch_raw_uv[4];
+    GeRawFormat            raw_formats[GE_RAW_FORMATS];     /* those the game uses */
+    uint32_t               raw_format_count;
     int                    batch_self_read; /* the texture is the render target */
     uint32_t               batch_fface;     /* FFACE the open batch is drawn with */
     uint32_t               batch_flip;          /* GE_VJOB_FLAG_FLIP while FFACE differs from it */
@@ -1208,7 +1329,12 @@ typedef struct {
     uint32_t               bound_tex_lookup;    /* ... or a target to be read through bound_palette: */
                                         /* GE_FVK_DEPTH, GE_FVK_INDEX, GE_FVK_INDEX16 or 0 */
     uint32_t               bound_tex_fmt;       /* format behind GE_FVK_INDEX16: 5650, 5551 or 4444 */
+    uint32_t               bound_tex_clut;      /* the CLUT register for it, see tex_byte_of_pixels() */
+    int                    fail_white;          /* colour of pixels which fail the alpha test, see ge_fail_colour() */
+    uint32_t               bound_tex_byte;      /* which byte of each pixel the draw reads: 1, 2 or 0 = all */
     uint32_t               bound_tex_area[4];   /* its size in the target, then the target's, in pixels */
+    uint32_t               bound_tex_x;         /* where it starts in the target it is part of, in PSP pixels */
+    uint32_t               bound_tex_y;
     SceGxmTexture          bound_palette;
     uint32_t               last_tex_tbp;
     uint32_t               last_tex_tbw;
@@ -1243,7 +1369,11 @@ typedef struct {
     SceUID                 work_mem_uid;
     uint8_t               *work_mem_base;
     uint32_t               vram_shadow_valid;
-    uint8_t               *xstart_slab;
+    uint8_t               *xstart_slab;         /* allocated on first use */
+    SceUID                 xstart_slab_uid;
+    int                    xstart_slab_failed;
+    uint32_t               alloc_fail_bytes;    /* smallest buffer there was no memory for lately */
+    uint32_t               alloc_fail_frame;
     uint32_t               xstart_slab_head;
     GeXstartOv             xstart_ov[GE_XSTART_MAX_OVS];
 
@@ -1311,6 +1441,7 @@ typedef struct {
     float                  clear_bg_depth;
     uint8_t                clear_bg_stencil;
     uint32_t               scene_draw_count;
+    uint32_t               scene_kicked;    /* as many of them the GPU was given already */
     uint32_t               scene_max_pass;  /* 0=OPAQUE, 1=DISCARD, 2=TRANSLUCENT */
     int                    scene_2p_active; /* 1 while consecutive 2-pass cutout draws share 1 scene */
     int                    scene_clear_only;/* 1 while current scene contains only CMODE clear strips */
@@ -1323,15 +1454,25 @@ typedef struct {
     int                    scene_has_2d_overlay;
     int                    scene_stencil_read;  /* a draw depends on what the stencil holds */
     GeSelfCopy             self;                /* what draws read that sample their own target */
+    GeScreenPiece          piece;
     GeRamCopy              ram_copies[GE_RAM_COPIES];
     GeLookupPic            lookup_pics[GE_LOOKUP_PICS];
     uint32_t               bind_ext_x;      /* next bind: drawn width / height in PSP pixels (~0 = all) */
     uint32_t               bind_ext_y;
     int                    bind_alpha_view; /* next bind: blue goes to alpha, see ge_alpha_as_blue() */
+    const void            *bind_reads;      /* the texture of the draw a target is bound for: must not be freed */
     int                    scene_alpha_view;
     uint32_t               scene_ext_x;     /* open scene: valid width / height in PSP pixels (~0 = all) */
     uint32_t               scene_ext_y;
+    uint32_t               bind_win[4];     /* next bind: the draw stays inside x0, y0 .. x1, y1, in */
+                                    /* pixels of the target and whole tiles. x1 = 0: unknown */
+    uint32_t               scene_win[4];    /* open scene: the part of the target it is limited to */
     uint32_t               scene_splits;
+    uint32_t               late_solid[GE_LATE_RUNS];       /* see solid_wants_scene(): this frame, */
+    uint32_t               late_solid_last[GE_LATE_RUNS];  /* and the one before */
+    uint32_t               late_runs;
+    uint32_t               late_scene;
+    int                    late_open;
     uint32_t               frame_scenes;
     uint32_t               frame_clears_skipped;
     uint32_t               frame_zc_present;
@@ -1340,6 +1481,12 @@ typedef struct {
     uint32_t               known_disp_fb_cnt;
     uint32_t               large_fbs[4];    /* rendered larger than the screen */
     uint32_t               large_fb_cnt;
+    uint32_t               sheets[GE_MAX_SHEETS];   /* VRAM offsets of targets with several pictures */
+    uint32_t               sheet_cnt;
+    uint32_t               wide_fbs[4];     /* screen buffers with something in columns 480..511 */
+    uint32_t               wide_from[4];    /* the first frame each of them is wider in, */
+    uint32_t               wide_used[4];    /* and the last one that needed it */
+    uint32_t               wide_fb_cnt;
 
     /* Triple-buffered async 960x544 presentation buffers (zero sceGxmFinish stall!) */
     SceUID                 present_uid[GE_PRESENT_BUFS];
@@ -1370,6 +1517,8 @@ typedef struct {
     uint32_t               pending_fin_arg;
     uint32_t               max_finished_seq;
     uint8_t                slot_started[GXM_GE_MAX_LISTS];
+    uint8_t                slot_open[GXM_GE_MAX_LISTS];    /* the game was still writing it when it was sent */
+    int                    sync_signal;     /* the last signal was GE_SIG_SYNC, see ge_exec_finish() */
     uint32_t               list_queue[GXM_GE_MAX_LISTS];
     uint32_t               list_queue_len;
     uint32_t               last_boot_gen;
@@ -1388,6 +1537,17 @@ typedef struct {
     uint32_t               vram_tex_pages;      /* eDRAM pages read as textures */
     uint32_t               vram_static_data_pages;  /* Reserved (live eDRAM DLs/verts never frozen) */
     uint32_t               vram_xstart_pages;   /* eDRAM pages written locally in shadow by GE XSTART */
+    uint32_t               vram_mixed_pages;    /* likewise, but what the CPU writes there is merged in */
+    uint32_t               vram_base_missing;   /* mixed pages whose vram_base is still to be fetched */
+    uint8_t               *vram_base[32];       /* mixed pages as last seen in real eDRAM */
+    SceUID                 vram_base_uid[32];
+    uint8_t                vram_ge_owned[32][GE_VRAM_PAGE_SIZE / 128U]; /* 16-byte blocks only XSTART wrote */
+    uint32_t               vram_sum[32][8];     /* checksum of the real page behind vram_shadow */
+    uint32_t               vram_sum_pages;      /* pages that have one */
+    uint32_t               vram_owned_pages;    /* pages with such blocks */
+    uint32_t               vram_cpu_pages;      /* pages the CPU writes to as well */
+    uint32_t               vram_audited;        /* pages fetched although their hash saw no change */
+    uint32_t               vram_list_pages;     /* hot pages not yet fetched as such */
     uint32_t               vjob_vram_pages;     /* eDRAM pages read by in-flight Core 0/1 vertex workers */
     uint32_t               sub_vram_pages;      /* eDRAM pages read by in-flight Core 3 textures/CLUTs */
     uint32_t               vram_hot_pages;      /* dynamic pages copied without the sampled hash */
@@ -1403,6 +1563,7 @@ typedef struct {
 
     /* Real-time hybrid fallback & single-buffered VBlank presentation tracking */
     uint64_t               last_disp_set_us;
+    uint64_t               last_flip_us;    /* the game last showed another buffer than before */
     volatile int           presented_early; /* present_single_buffer() ran this frame */
     uint64_t               last_ge_draw_us;
     uint64_t               last_present_us;
@@ -1426,6 +1587,7 @@ typedef struct {
     uint32_t               frame_bbox_culled;
     uint32_t               frame_cmds;
     uint32_t               frame_refills;
+    uint64_t               last_refill_us;
     uint32_t               frame_rtts;
     uint32_t               frame_xstarts;
     uint32_t               frame_tex_uploads;
@@ -1613,6 +1775,13 @@ void        geTelemFlushFile(GxmGeCtx *c);
 void        geVramBounceInvalidate(GxmGeCtx *c);
 void        geVramBounceInvalidatePages(GxmGeCtx *c, uint32_t page_mask);
 void        geInvalidateCachedPspRam(GxmGeCtx *c);
+/* Commands are about to be read from there: make sure that they are the newest ones */
+void        geVramListRead(GxmGeCtx *c, uint32_t off);
+/* XSTART is about to write these pages of vram_shadow, or has written them in a saved state */
+void        geVramPagesAuthored(GxmGeCtx *c, uint32_t pages, int base_known);
+void        geVramRangeWritten(GxmGeCtx *c, uint32_t off, uint32_t end);
+/* A list is done: let the CPU see what XSTART wrote next to its own data */
+void        geVramGiveBack(GxmGeCtx *c);
 const void *gePspDataPtr(GxmGeCtx *c, uint32_t psp_addr, uint32_t min_len, uint32_t *avail_out);
 const void *gePspTexPtr(GxmGeCtx *c, uint32_t psp_addr, uint32_t min_len, uint32_t *avail_out);
 const void *gePspVramFresh(GxmGeCtx *c, uint32_t vram_off, uint32_t len);
@@ -1632,12 +1801,13 @@ int                     geShaderMgrInit(GxmGeCtx *c);
 void                    geShaderMgrTerm(GxmGeCtx *c);
 void        geVfbPrepareSelfRead(GxmGeCtx *c, const GeState *ge, const GeVertex *gpu_v,
                                  const uint16_t *draw_i, uint32_t i_count);
-const SceGxmTexture *geVfbTexture(const GxmGeCtx *c, const GeVfb *v);
+SceGxmTexture geVfbTexture(GxmGeCtx *c, const GeVfb *v, uint32_t w, uint32_t h, float scale[2]);
 void geVfbFetchAlpha(GxmGeCtx *c, GeVfb *v);
+void geVfbKeepAlpha(GxmGeCtx *c, uint32_t fbp, uint32_t zbp);
 const SceGxmTexture *geVfbLookupPicture(GxmGeCtx *c, GeVfb *v, uint32_t w, uint32_t h, uint32_t clut,
                                         const uint32_t palette[256]);
 const GeRamCopy *geRamCopyUse(GxmGeCtx *c, uint32_t addr, uint32_t stride, uint32_t fmt, int as_texture);
-SceGxmVertexProgram *geShaderMgrGetRawVert(GxmGeCtx *c, uint32_t raw, int clip_idx);
+SceGxmVertexProgram *geShaderMgrGetRawVert(GxmGeCtx *c, uint32_t format, int exact_clip, const GeVertUniforms **vu);
 SceGxmVertexProgram *geShaderMgrGetClipVert(GxmGeCtx *c, uint32_t idx,
                                             const GeVertUniforms **vu);
 SceGxmFragmentProgram  *geShaderMgrGetFrag(GxmGeCtx *c, enum GeFragProg kind,
@@ -1656,6 +1826,9 @@ void        geVramShadowCommitRange(GxmGeCtx *c, uint32_t off, uint32_t end);
 void        geVfbEndScene(GxmGeCtx *c);
 void        geVfbEndSceneSubmit(GxmGeCtx *c);
 GeVfb      *geVfbFindByOff(GxmGeCtx *c, uint32_t vram_off);
+GeVfb      *geVfbFindAround(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t psm, uint32_t *x, uint32_t *y);
+uint32_t    geVfbBesideShown(const GxmGeCtx *c, uint32_t fbp, uint32_t stride, uint32_t psm, float min_x);
+void        geVfbNoteHidden(GxmGeCtx *c, uint32_t fbp);
 void        geVfbNoteTarget(GxmGeCtx *c, uint32_t fbp, uint32_t reg_w, uint32_t reg_h,
                             float vp_half_h);
 GeDepthBuf *geDepthFind(GxmGeCtx *c, uint32_t zbp_off);
@@ -1664,8 +1837,10 @@ void        geVfbForgetAll(GxmGeCtx *c);
 int         geVfbIsRepeatedFlip(const GxmGeCtx *c, uint32_t disp_top);
 int         geVfbIsLargeOff(const GxmGeCtx *c, uint32_t fbp);
 int         geVfbIsMainOff(const GxmGeCtx *c, uint32_t fbp);
-GeVfb      *geVfbFindTexture(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t w, uint32_t h);
+GeVfb      *geVfbFindTexture(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t psm);
 void        geVfbHandleXstart(GxmGeCtx *c, uint32_t xstart_arg);
+int         geCopyIsBackground(const GxmGeCtx *c, const GxmGeRingCmd *cmd);
+int         geCopyIsWaiting(const GxmGeCtx *c);
 void        geVfbHandleDmacToVram(GxmGeCtx *c, uint32_t dst_vram, uint32_t src_ram, uint32_t size);
 void        geVfbHandleDmacFromVram(GxmGeCtx *c, uint32_t dst_ram, uint32_t src_vram, uint32_t size);
 void        geVfbPresentDisplay(GxmGeCtx *c, uint32_t disp_top, uint32_t disp_stride,

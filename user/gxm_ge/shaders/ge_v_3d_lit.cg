@@ -51,6 +51,7 @@
 #endif
 
 #include "ge_clip.cgh"
+#include "ge_vcolour.cgh"
 
 struct GeVertIn {
     float3 pos : POSITION;
@@ -146,7 +147,7 @@ GeVertOut main(GeVertIn input)
     float  nlen2   = dot(viewNrm, viewNrm);
     viewNrm = viewNrm * (rsqrt(max(nlen2, 1e-12f)) * step(1e-12f, nlen2));
 
-    float4 outCol  = input.col;
+    float4 outCol  = vertex_colour(input.col);
     float3 outSpec = float3(0.0f, 0.0f, 0.0f);
 
 #if NL > 0
@@ -195,8 +196,8 @@ GeVertOut main(GeVertIn input)
   #if TGSRC == 1
     float4 srcVec = float4(input.pos, 1.0f);
   #elif TGSRC == 2
-    /* z = 1 keeps q = 1 for texture matrices built from a 4x4 identity */
-    float4 srcVec = float4(input.uv.x, input.uv.y, 1.0f, 1.0f);
+    /* z is 0: a matrix may well have 1 in both the third and the last column of the q row */
+    float4 srcVec = float4(input.uv.x, input.uv.y, 0.0f, 1.0f);
   #elif TGSRC == 3
     float  nl     = dot(input.nrm, input.nrm);
     float4 srcVec = float4((nl > 1e-12f) ? (input.nrm * rsqrt(nl)) : float3(0.0f, 0.0f, 1.0f), 1.0f);

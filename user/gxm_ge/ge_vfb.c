@@ -194,6 +194,20 @@ GeDepthBuf *geDepthFind(GxmGeCtx *c, uint32_t zbp_off)
 static void vfb_release(GxmGeCtx *c, GeVfb *v);
 
 /*
+ * Is this memory what the next draw reads? Its texture is chosen before its target is bound, and
+ * binding may need memory. The GPU crashes if the texture is gone by the time it draws.
+ */
+static int is_read_next(const GxmGeCtx *c, const void *mem, uint32_t bytes)
+{
+    return mem != NULL && (uintptr_t)c->bind_reads - (uintptr_t)mem < bytes;
+}
+
+static int vfb_is_read_next(const GxmGeCtx *c, const GeVfb *v)
+{
+    return is_read_next(c, v->mem, v->gxm_stride * v->gxm_h * 4U);
+}
+
+/*
  * Give back the buffer that has gone unused the longest, for when memory runs out. Games
  * switch sets: GTA: Vice City Stories' pause menu has its own colour and depth buffers, and
  * found no room for them next to the ones left over from the street.
@@ -225,7 +239,7 @@ static int reclaim_idle_buffer(GxmGeCtx *c)
         GeVfb   *v    = &c->vfbs[i];
         uint32_t used = (v->sampled_frame > v->last_draw_frame) ? v->sampled_frame : v->last_draw_frame;
         if (!v->in_use || v == c->cur_vfb || (int32_t)(now - used) <= (int32_t)oldest ||
-            v->vram_off == (c->last_disp_top & PSP_VRAM_MASK))
+            v->vram_off == (c->last_disp_top & PSP_VRAM_MASK) || vfb_is_read_next(c, v))
             continue;
         oldest = now - used;
         v_pick = v;
@@ -257,6 +271,8 @@ static int reclaim_idle_buffer(GxmGeCtx *c)
 static void ram_copy_free(GeRamCopy *r);
 static void lookup_pic_free(GeLookupPic *p);
 
+static void screen_piece_settle(GxmGeCtx *c);
+
 static void self_copy_free(GxmGeCtx *c)
 {
     GeSelfCopy *s = &c->self;
@@ -278,6 +294,7 @@ static void trim_depth_buffers(GxmGeCtx *c)
     if ((c->frame_no & 63U) != 0U)
         return;
     if (c->self.mem != NULL && (int32_t)(c->frame_no - c->self.last_frame) >= GE_TRIM_FRAMES) {
+        screen_piece_settle(c);
         geVfbEndScene(c);
         sceGxmFinish(c->gxm);
         self_copy_free(c);
@@ -303,34 +320,88 @@ static void trim_depth_buffers(GxmGeCtx *c)
     }
 }
 
+/* What alloc_buffer() may do */
+enum {
+    GE_BUF_URGENT   = 1,    /* ask for memory even if there was none a moment ago */
+    GE_BUF_GPU_ONLY = 2     /* the CPU never touches it, not even to clear it */
+};
+
+/* Where alloc_buffer() found room */
+enum { GE_IN_MAIN, GE_IN_CDRAM, GE_IN_CACHED };
+
 /*
- * Memory for a colour or depth buffer, reclaiming idle ones until it fits. What they give
- * back may be video memory, so that is tried again as well.
+ * Cached main memory. All memory that is not cached shares one window of 47 MiB, which is full long
+ * before memory is. The GPU does not mind, but nothing of this may ever get into the CPU caches.
  */
-static void *alloc_buffer(GxmGeCtx *c, uint32_t bytes, uint32_t align, SceUID *uid, int *in_cdram)
-{
-    const SceGxmMemoryAttribFlags rw = SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE;
-
-    *in_cdram = 0;
-    void *mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, bytes, align, rw, uid);
-    while (mem == NULL && reclaim_idle_buffer(c)) {
-        mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, bytes, align, rw, uid);
-        if (mem != NULL)
-            *in_cdram = 1;
-        else
-            mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, bytes, align, rw, uid);
-    }
-    return mem;
-}
-
-/* Video memory, if 2 MiB of it stay free for a second screen buffer */
-static void *alloc_spare_cdram(uint32_t bytes, uint32_t align, SceUID *uid)
+static void *alloc_cached(uint32_t bytes, uint32_t align, SceUID *uid)
 {
     SceKernelFreeMemorySizeInfo fmi;
     sceClibMemset(&fmi, 0, sizeof(fmi));
     fmi.size = sizeof(fmi);
-    if (sceKernelGetFreeMemorySize(&fmi) < 0 ||
-        fmi.size_cdram < ge_align_up(bytes, 256U * 1024U) + 2048U * 1024U)
+    if (sceKernelGetFreeMemorySize(&fmi) < 0 || (uint32_t)fmi.size_user < bytes + GE_KEEP_USER_MEMORY)
+        return NULL;
+    return geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, align,
+                      SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE, uid);
+}
+
+/* Fill w x h 32-bit values, without the CPU */
+static int gpu_fill(void *mem, uint32_t w, uint32_t h, uint32_t value)
+{
+    return sceGxmTransferFill(value, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, mem, 0U, 0U, w, h,
+                              (int32_t)(w * 4U), NULL, 0U, NULL) >= 0 &&
+           sceGxmTransferFinish() >= 0;
+}
+
+/*
+ * Memory for a colour or depth buffer, reclaiming idle ones until it fits. What they give
+ * back may be video memory, so that is tried again as well.
+ */
+static void *alloc_buffer(GxmGeCtx *c, uint32_t bytes, uint32_t align, SceUID *uid, int *where, int flags)
+{
+    const SceGxmMemoryAttribFlags rw = SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE;
+
+    /* Asking in vain takes long: wait a little before the next time */
+    int   hopeless = (flags & GE_BUF_URGENT) == 0 && c->alloc_fail_bytes != 0U && bytes >= c->alloc_fail_bytes &&
+                     c->frame_no - c->alloc_fail_frame < GE_ALLOC_RETRY_FRAMES;
+    void *mem      = NULL;
+
+    *where = GE_IN_MAIN;
+    if (!hopeless)
+        mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, bytes, align, rw, uid);
+    if (mem == NULL && (flags & GE_BUF_GPU_ONLY) != 0) {
+        mem = alloc_cached(bytes, align, uid);
+        if (mem != NULL)
+            *where = GE_IN_CACHED;
+    }
+    if (mem != NULL || hopeless)
+        return mem;
+
+    while (mem == NULL && reclaim_idle_buffer(c)) {
+        mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, bytes, align, rw, uid);
+        if (mem != NULL)
+            *where = GE_IN_CDRAM;
+        else
+            mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, bytes, align, rw, uid);
+    }
+    if (mem == NULL) {
+        c->alloc_fail_bytes = bytes;
+        c->alloc_fail_frame = c->frame_no;
+    }
+    return mem;
+}
+
+/* Video memory, if enough of it stays free for two screen buffers */
+static void *alloc_spare_cdram(const GxmGeCtx *c, uint32_t bytes, uint32_t align, SceUID *uid)
+{
+    uint32_t screens = 0U;
+    for (uint32_t i = 0; i < GE_MAX_VFBS; ++i)
+        screens += c->vfbs[i].in_use && c->vfbs[i].in_cdram && geVfbIsMainOff(c, c->vfbs[i].vram_off);
+
+    uint32_t                    reserve = (screens >= 2U) ? 0U : 2048U * 1024U;
+    SceKernelFreeMemorySizeInfo fmi;
+    sceClibMemset(&fmi, 0, sizeof(fmi));
+    fmi.size = sizeof(fmi);
+    if (sceKernelGetFreeMemorySize(&fmi) < 0 || fmi.size_cdram < ge_align_up(bytes, 256U * 1024U) + reserve)
         return NULL;
     return geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, bytes, align,
                       SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE, uid);
@@ -386,10 +457,11 @@ static GeDepthBuf *depth_pool_get(GxmGeCtx *c, uint32_t zbp_off, uint32_t w, uin
      * Depth + stencil take 2.5 MiB at 960x544. Keep them in fast on-die CDRAM when
      * at least 2 MiB remains reserved for the second 960x544 display VFB.
      */
-    d->mem = alloc_spare_cdram(total, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, &d->mem_uid);
+    int where = GE_IN_CDRAM;
+    d->mem = alloc_spare_cdram(c, total, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, &d->mem_uid);
     if (!d->mem) {
-        int in_cdram;
-        d->mem = alloc_buffer(c, total, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, &d->mem_uid, &in_cdram);
+        d->mem = alloc_buffer(c, total, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, &d->mem_uid, &where,
+                              GE_BUF_GPU_ONLY);
     }
     if (!d->mem) {
         static int s_dp_err = 0;
@@ -404,9 +476,18 @@ static GeDepthBuf *depth_pool_get(GxmGeCtx *c, uint32_t zbp_off, uint32_t w, uin
     /* Initialize depth to 1.0f (far) and stencil to 0 */
     float   *depth   = (float *)d->mem;
     uint8_t *stencil = (uint8_t *)d->mem + depth_bytes;
-    for (uint32_t i = 0; i < np; ++i)
-        depth[i] = 1.0f;
-    sceClibMemset(stencil, 0, np);
+    if (where == GE_IN_CACHED) {
+        if (!gpu_fill(depth, aw, ah, 0x3F800000U) || !gpu_fill(stencil, aw / 4U, ah, 0U)) {
+            geGpuFree(d->mem_uid, d->mem);
+            d->mem_uid = -1;
+            d->mem     = NULL;
+            return NULL;
+        }
+    } else {
+        for (uint32_t i = 0; i < np; ++i)
+            depth[i] = 1.0f;
+        sceClibMemset(stencil, 0, np);
+    }
 
     int err = sceGxmDepthStencilSurfaceInit(&d->surf,
                                             SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8,
@@ -452,6 +533,7 @@ static void vfb_release(GxmGeCtx *c, GeVfb *v)
     if (c->self.vram_off == v->vram_off)
         c->self.valid = 0;
     geGpuFree(v->mem_uid, v->mem);
+    c->alloc_fail_bytes = 0U;
     volatile uint32_t *saved_notif = v->notif_ptr;
     sceClibMemset(v, 0, sizeof(*v));
     v->mem_uid            = -1;
@@ -464,6 +546,24 @@ static int vfb_is_large_off(const GxmGeCtx *c, uint32_t vram_off)
     for (uint32_t i = 0; i < c->large_fb_cnt; ++i) {
         if (c->large_fbs[i] == vram_off)
             return 1;
+    }
+    return 0;
+}
+
+static int vfb_is_sheet(const GxmGeCtx *c, uint32_t vram_off)
+{
+    for (uint32_t i = 0; i < c->sheet_cnt; ++i) {
+        if (c->sheets[i] == vram_off)
+            return 1;
+    }
+    return 0;
+}
+
+static int vfb_is_wide(const GxmGeCtx *c, uint32_t vram_off)
+{
+    for (uint32_t i = 0; i < c->wide_fb_cnt; ++i) {
+        if (c->wide_fbs[i] == vram_off)
+            return (int32_t)(c->frame_no - c->wide_from[i]) >= 0 && c->frame_no - c->wide_used[i] < GE_WIDE_FRAMES;
     }
     return 0;
 }
@@ -507,6 +607,51 @@ void geVfbNoteTarget(GxmGeCtx *c, uint32_t fbp, uint32_t reg_w, uint32_t reg_h, 
 }
 
 /*
+ * Two screen buffers may lie side by side in one surface twice as wide. What is drawn from min_x
+ * on belongs to the right one, if that has been on screen. Returns how many pixels further right
+ * it begins, or 0.
+ */
+uint32_t geVfbBesideShown(const GxmGeCtx *c, uint32_t fbp, uint32_t stride, uint32_t psm, float min_x)
+{
+    uint32_t off = fbp & PSP_VRAM_MASK;
+    uint32_t bpp = (psm == GE_PSM_8888) ? 4U : 2U;
+
+    for (uint32_t i = 0; i < c->known_disp_fb_cnt; ++i) {
+        uint32_t shown = c->known_disp_fbs[i];
+        uint32_t x     = (shown - off) / bpp;
+        if (shown > off && shown - off < stride * bpp && min_x > (float)x - 0.5f)
+            return x;
+    }
+    return 0U;
+}
+
+/*
+ * A screen buffer is 512 pixels wide in memory. Some games use the 32 columns next to the picture
+ * as scratch space for their effects: from the next frame on, that buffer gets them here as well.
+ * Not at once, since a buffer loses its picture when it changes its size.
+ *
+ * It costs a lot, up to half the speed, and the effect may be a short one, like the crash of a car.
+ */
+void geVfbNoteHidden(GxmGeCtx *c, uint32_t fbp)
+{
+    uint32_t off = fbp & PSP_VRAM_MASK;
+
+    for (uint32_t i = 0; i < c->wide_fb_cnt; ++i) {
+        if (c->wide_fbs[i] == off) {
+            if (c->frame_no - c->wide_used[i] >= GE_WIDE_FRAMES)
+                c->wide_from[i] = c->frame_no + 1U;
+            c->wide_used[i] = c->frame_no;
+            return;
+        }
+    }
+    if (c->wide_fb_cnt < 4U && vfb_is_known_main_off(c, off)) {
+        c->wide_from[c->wide_fb_cnt]  = c->frame_no + 1U;
+        c->wide_used[c->wide_fb_cnt]  = c->frame_no;
+        c->wide_fbs[c->wide_fb_cnt++] = off;
+    }
+}
+
+/*
  * Drop every target and finished picture. The game went on without them while the renderer
  * was off (or another state was loaded): whatever they show is out of date by now, and real
  * eDRAM holds the truth until something is drawn again.
@@ -526,6 +671,8 @@ void geVfbForgetAll(GxmGeCtx *c)
     c->cur_vfb         = NULL;
     c->last_disp_top   = 0U;
     c->presented_early = 0;
+    c->sheet_cnt       = 0U;
+    c->wide_fb_cnt     = 0U;
 }
 
 int geVfbIsLargeOff(const GxmGeCtx *c, uint32_t fbp)
@@ -536,6 +683,33 @@ int geVfbIsLargeOff(const GxmGeCtx *c, uint32_t fbp)
 int geVfbIsMainOff(const GxmGeCtx *c, uint32_t fbp)
 {
     return vfb_is_known_main_off(c, fbp & PSP_VRAM_MASK);
+}
+
+/*
+ * A screen buffer needs the video memory something else was given: take the picture drawn longest
+ * ago. Returns 0 when there is none left.
+ */
+static int free_spare_cdram(GxmGeCtx *c)
+{
+    GeVfb *pick = NULL;
+
+    for (uint32_t i = 0; i < GE_MAX_VFBS; ++i) {
+        GeVfb *v = &c->vfbs[i];
+        if (v->in_use && v->in_cdram && v != c->cur_vfb && !vfb_is_known_main_off(c, v->vram_off) &&
+            !vfb_is_read_next(c, v) &&
+            (pick == NULL || v->last_use < pick->last_use))
+            pick = v;
+    }
+    if (pick != NULL) {
+        vfb_release(c, pick);
+        return 1;
+    }
+    if (c->self.mem == NULL || is_read_next(c, c->self.mem, c->self.bytes))
+        return 0;
+    geVfbEndSceneSubmit(c);
+    sceGxmFinish(c->gxm);
+    self_copy_free(c);
+    return 1;
 }
 
 static GeVfb *vfb_create(GxmGeCtx *c, uint32_t vram_off, uint32_t psp_stride,
@@ -551,7 +725,7 @@ static GeVfb *vfb_create(GxmGeCtx *c, uint32_t vram_off, uint32_t psp_stride,
             pick = i;
             break;
         }
-        if (&c->vfbs[i] != c->cur_vfb && c->vfbs[i].last_use < oldest) {
+        if (&c->vfbs[i] != c->cur_vfb && !vfb_is_read_next(c, &c->vfbs[i]) && c->vfbs[i].last_use < oldest) {
             oldest = c->vfbs[i].last_use;
             pick   = i;
         }
@@ -570,7 +744,7 @@ static GeVfb *vfb_create(GxmGeCtx *c, uint32_t vram_off, uint32_t psp_stride,
     uint32_t scale      = GE_SCALE_FACTOR;
     uint32_t gxm_w      = psp_w * scale;
     uint32_t gxm_h      = psp_h * scale;
-    int      use_tiled  = (gxm_w >= 32U && gxm_h >= 32U &&
+    int      use_tiled  = (!vfb_is_sheet(c, vram_off) && !vfb_is_wide(c, vram_off) && gxm_w >= 32U && gxm_h >= 32U &&
                            (gxm_w & 31U) == 0U && (gxm_h & 31U) == 0U) ? 1 : 0;
     uint32_t gxm_stride = use_tiled ? gxm_w : ge_align_up(gxm_w, 64U);
     uint32_t bytes      = gxm_stride * gxm_h * 4U;
@@ -583,30 +757,39 @@ static GeVfb *vfb_create(GxmGeCtx *c, uint32_t vram_off, uint32_t psp_stride,
     void   *mem      = NULL;
     SceUID  uid      = -1;
     int     in_cdram = 0;
+    int     where    = GE_IN_MAIN;
 
     int full_size = (gxm_w == GE_NATIVE_W && gxm_h == GE_NATIVE_H);
-    if ((prefer_cdram && full_size) || vfb_is_large_off(c, vram_off)) {
+    if ((prefer_cdram && full_size) || vfb_is_large_off(c, vram_off) || vfb_is_wide(c, vram_off)) {
         mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
                          bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT,
                          SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE,
                          &uid);
+        while (!mem && prefer_cdram && free_spare_cdram(c)) {
+            mem = geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+                             bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT,
+                             SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE,
+                             &uid);
+        }
         if (mem)
             in_cdram = 1;
     }
     if (!mem && full_size && !prefer_cdram) {
         /* Passes over the whole screen, e.g. the outlines of The Simpsons Game */
-        mem = alloc_spare_cdram(bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &uid);
+        mem = alloc_spare_cdram(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &uid);
         if (mem)
             in_cdram = 1;
     }
     if (!mem) {
         /* Its render target exists already, but no buffer refers to it yet */
         c->rt_keep = rt;
-        mem        = alloc_buffer(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &uid, &in_cdram);
+        mem        = alloc_buffer(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &uid, &where,
+                                  (prefer_cdram ? GE_BUF_URGENT : 0) | (use_tiled ? GE_BUF_GPU_ONLY : 0));
+        in_cdram   = (where == GE_IN_CDRAM);
         c->rt_keep = NULL;
     }
     if (!mem && !prefer_cdram) {
-        mem = alloc_spare_cdram(bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &uid);
+        mem = alloc_spare_cdram(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &uid);
         if (mem)
             in_cdram = 1;
     }
@@ -625,7 +808,12 @@ static GeVfb *vfb_create(GxmGeCtx *c, uint32_t vram_off, uint32_t psp_stride,
         return NULL;
     }
 
-    sceClibMemset(mem, 0, bytes);
+    if (where != GE_IN_CACHED) {
+        sceClibMemset(mem, 0, bytes);
+    } else if (!gpu_fill(mem, gxm_stride, gxm_h, 0U)) {
+        geGpuFree(uid, mem);
+        return NULL;
+    }
 
     int err;
     if (use_tiled) {
@@ -711,6 +899,39 @@ GeVfb *geVfbFindByOff(GxmGeCtx *c, uint32_t vram_off)
             return &c->vfbs[i];
     }
     return NULL;
+}
+
+/*
+ * The target that address is in, and the pixel it stands for. Games put several small pictures
+ * into one large target and read each of them by its own address.
+ */
+GeVfb *geVfbFindAround(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t psm, uint32_t *x, uint32_t *y)
+{
+    uint32_t off  = vram_off & PSP_VRAM_MASK;
+    uint32_t bpp  = (psm == GE_PSM_8888 || psm == GE_PSM_T32) ? 4U : 2U;
+    GeVfb   *best = geVfbFindByOff(c, off);
+
+    *x = 0U;
+    *y = 0U;
+    if (best != NULL || tbw == 0U)
+        return best;
+
+    for (uint32_t i = 0; i < GE_MAX_VFBS; ++i) {
+        GeVfb   *v      = &c->vfbs[i];
+        uint32_t stride = tbw * bpp;
+        if (!v->in_use || !v->has_ever_drawn || v->vram_off > off || v->psp_stride != tbw ||
+            ((v->psp_fmt == GE_PSM_8888) ? 4U : 2U) != bpp)
+            continue;
+
+        uint32_t at_x = ((off - v->vram_off) % stride) / bpp;
+        uint32_t at_y = (off - v->vram_off) / stride;
+        if (at_x >= v->psp_w || at_y >= v->psp_h || (best != NULL && best->last_use > v->last_use))
+            continue;
+        best = v;
+        *x   = at_x;
+        *y   = at_y;
+    }
+    return best;
 }
 
 static GeVfb *vfb_find_by_off(GxmGeCtx *c, uint32_t vram_off)
@@ -803,10 +1024,40 @@ static int blit_fs_submit(GxmGeCtx *c, GeRtEntry *dst_rt, SceGxmColorSurface *ds
     return 1;
 }
 
+static void blit_rect_to_surface(GxmGeCtx *c, GeRtEntry *dst_rt, SceGxmColorSurface *dst_surf,
+                                 uint32_t dst_w, uint32_t dst_h,
+                                 const SceGxmTexture *src_tex,
+                                 float x0, float y0, float x1, float y1,
+                                 float u0, float v0, float u1, float v1);
+
+/* Something wants to see the picture a piece of the screen was meant for */
+static void screen_piece_copy(GxmGeCtx *c, GeVfb *v)
+{
+    const GeScreenPiece *p     = &c->piece;
+    const GeSelfCopy    *s     = &c->self;
+    const float          scale = (float)v->scale;
+    int                  valid = s->valid;
+
+    if (p->picture != v->vram_off || s->mem == NULL)
+        return;
+    blit_rect_to_surface(c, v->rt_entry, &v->color_surf, v->gxm_w, v->gxm_h, &s->tex,
+                         0.0f, 0.0f, (float)p->w * scale, (float)p->h * scale,
+                         (float)(p->x * GE_SCALE_FACTOR) / (float)s->gxm_w,
+                         (float)(p->y * GE_SCALE_FACTOR) / (float)s->gxm_h,
+                         (float)((p->x + p->w) * GE_SCALE_FACTOR) / (float)s->gxm_w,
+                         (float)((p->y + p->h) * GE_SCALE_FACTOR) / (float)s->gxm_h);
+    c->self.valid = valid;
+}
+
 static void vfb_ensure_restored_submit(GxmGeCtx *c, GeVfb *v)
 {
     if (!v || v->needs_restore_slot < 0)
         return;
+    if (v->needs_restore_slot == GE_RESTORE_PIECE) {
+        v->needs_restore_slot = -1;
+        screen_piece_copy(c, v);
+        return;
+    }
     int rs = v->needs_restore_slot;
     v->needs_restore_slot = -1;
     if ((uint32_t)rs < GE_PRESENT_BUFS && c->present_mem[rs] != NULL) {
@@ -1026,6 +1277,8 @@ int geVfbInit(GxmGeCtx *c)
     c->present_frame_id  = 0;
     c->known_disp_fb_cnt = 0U;
     c->large_fb_cnt      = 0U;
+    c->sheet_cnt         = 0U;
+    c->wide_fb_cnt       = 0U;
     return 0;
 }
 
@@ -1124,6 +1377,7 @@ void geVfbEndSceneSubmit(GxmGeCtx *c)
     c->in_scene               = 0;
     c->in_scene_owner         = 0;
     c->scene_draw_count       = 0;
+    c->scene_kicked           = 0;
     c->scene_max_pass         = 0;
     c->scene_2p_active        = 0;
     c->scene_clear_only       = 0;
@@ -1183,7 +1437,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
         stride = 512U;
 
     /* Any other draw into the target makes its copy outdated */
-    if (c->self.vram_off == vram_off && !c->self.active)
+    if (c->self.vram_off == vram_off && !c->self.active && !c->self.apart)
         c->self.valid = 0;
 
     /* Consume the caller's one-shot draw extent (whole surface unless explicitly bounded) */
@@ -1192,6 +1446,15 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     c->bind_ext_x  = GE_EXTENT_ALL;
     c->bind_ext_y  = GE_EXTENT_ALL;
     int covered    = (ext_x <= c->scene_ext_x && ext_y <= c->scene_ext_y);
+
+    uint32_t win[4];
+    __builtin_memcpy(win, c->bind_win, sizeof(win));
+    c->bind_win[2] = 0U;
+    if (need_depth)
+        win[2] = 0U;
+    if (c->scene_win[2] != 0U)
+        covered = (win[2] != 0U && win[0] >= c->scene_win[0] && win[1] >= c->scene_win[1] &&
+                   win[2] <= c->scene_win[2] && win[3] <= c->scene_win[3]);
 
     int alpha_view     = c->bind_alpha_view;
     int same_view      = (alpha_view == c->scene_alpha_view);
@@ -1215,7 +1478,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
                          c->cur_vfb->vram_off == vram_off &&
                          (!need_depth || (c->cur_depth != NULL && c->cur_depth->zbp_off == z_off)) &&
                          ((stride == 512U && c->cur_vfb->psp_w == 480U && c->cur_vfb->psp_h == 272U &&
-                           !vfb_is_large_off(c, vram_off)) ||
+                           !vfb_is_large_off(c, vram_off) && !vfb_is_wide(c, vram_off)) ||
                           (reg_w >= 16U && reg_h >= 16U &&
                            reg_w <= c->cur_vfb->psp_w && reg_h <= c->cur_vfb->psp_h)), 1)) {
         GeVfb *v = c->cur_vfb;
@@ -1241,7 +1504,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     int is_main_fb = (stride == 512U && vfb_is_known_main_off(c, vram_off));
 
     if (is_main_fb || (stride == 512U && psp_w > 256U && psp_h >= 240U && psp_h <= 288U)) {
-        psp_w = 480U;
+        psp_w = vfb_is_wide(c, vram_off) ? 512U : 480U;
         psp_h = 272U;
     } else {
         if (psp_w < 16U || psp_w > 512U) psp_w = (stride <= 480U) ? stride : 480U;
@@ -1277,13 +1540,18 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
         present_single_buffer(c, left);
 
     GeVfb *v = vfb_find_by_off(c, vram_off);
+    int    keep = (v != NULL && vfb_is_read_next(c, v));   /* it changes its size with the next draw then */
+    if (v != NULL && !keep && v->is_tiled && v->last_draw_frame != c->frame_no && vfb_is_sheet(c, vram_off)) {
+        vfb_release(c, v);
+        v = NULL;
+    }
     if (v != NULL) {
         /* Reallocate cleanly if dimensions grew (release old slot first so no duplicate vram_off!) */
-        if (is_main_fb && (v->psp_w != psp_w || v->psp_h != psp_h)) {
+        if (!keep && is_main_fb && (v->psp_w != psp_w || v->psp_h != psp_h)) {
             /* A former large target that became a screen buffer */
             vfb_release(c, v);
             v = vfb_create(c, vram_off, stride, psp_w, psp_h, psm, 1);
-        } else if (psp_w > v->psp_w || psp_h > v->psp_h) {
+        } else if (!keep && (psp_w > v->psp_w || psp_h > v->psp_h)) {
             uint32_t nw = (psp_w > v->psp_w) ? psp_w : v->psp_w;
             uint32_t nh = (psp_h > v->psp_h) ? psp_h : v->psp_h;
             vfb_release(c, v);
@@ -1307,7 +1575,8 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
      */
     int         post_pass    = (v->sampled_frame == c->frame_no + 1U);
     int         expects_z    = (c->frame_no + 1U - v->depth_frame) <= 2U;
-    int         attach_depth = (need_depth || (is_main_fb && !post_pass && expects_z)) ? 1 : 0;
+    int         windowed     = (win[2] != 0U && !v->is_tiled);
+    int         attach_depth = (need_depth || (!windowed && is_main_fb && !post_pass && expects_z)) ? 1 : 0;
     if (need_depth)
         v->depth_frame = c->frame_no + 1U;
     GeDepthBuf *d            = attach_depth ? depth_pool_get(c, z_off, v->gxm_w, v->gxm_h) : NULL;
@@ -1348,7 +1617,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     SceGxmValidRegion *region_ptr = NULL;
     c->scene_ext_x = GE_EXTENT_ALL;
     c->scene_ext_y = GE_EXTENT_ALL;
-    if (!is_main_fb && ext_x != GE_EXTENT_ALL && ext_y != GE_EXTENT_ALL) {
+    if (!windowed && !is_main_fb && ext_x != GE_EXTENT_ALL && ext_y != GE_EXTENT_ALL) {
         uint32_t rw = ge_align_up(max_u32(ext_x, v->grown_x) * v->scale, SCE_GXM_TILE_SIZEX);
         uint32_t rh = ge_align_up(max_u32(ext_y, v->grown_y) * v->scale, SCE_GXM_TILE_SIZEY);
         if (rw > v->gxm_w) rw = v->gxm_w;
@@ -1362,13 +1631,40 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
         }
     }
 
+    SceGxmColorSurface surf    = v->color_surf;
+    GeRtEntry         *rt      = v->rt_entry;
+    uint32_t           scene_w = v->gxm_w;
+    uint32_t           scene_h = v->gxm_h;
+
+    /*
+     * Just the tiles one strip of an effect touches: a surface of its own on the same memory. Only
+     * a linear target can be cut up like that, for a tiled one GXM takes the width as the stride.
+     */
+    c->scene_win[2] = 0U;
+    if (windowed) {
+        scene_w = win[2] - win[0];
+        scene_h = win[3] - win[1];
+        rt = rt_pool_get(c, scene_w, scene_h);
+        if (rt == NULL ||
+            sceGxmColorSurfaceInit(&surf, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_LINEAR,
+                                   SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+                                   scene_w, scene_h, v->gxm_stride,
+                                   (uint32_t *)v->mem + win[1] * v->gxm_stride + win[0]) < 0) {
+            surf    = v->color_surf;
+            rt      = v->rt_entry;
+            scene_w = v->gxm_w;
+            scene_h = v->gxm_h;
+        } else {
+            __builtin_memcpy(c->scene_win, win, sizeof(win));
+        }
+    }
+
     /* The same memory, with alpha where blue would be */
-    SceGxmColorSurface surf = v->color_surf;
     if (alpha_view)
         sceGxmColorSurfaceSetFormat(&surf, SCE_GXM_COLOR_FORMAT_U8U8U8U8_BGRA);
     c->scene_alpha_view = alpha_view;
 
-    int err = begin_scene(c, v->rt_entry, &surf, d ? &d->surf : NULL, v->gxm_w, v->gxm_h, region_ptr);
+    int err = begin_scene(c, rt, &surf, d ? &d->surf : NULL, scene_w, scene_h, region_ptr);
     if (d && skip_zload)
         sceGxmDepthStencilSurfaceSetForceLoadMode(&d->surf, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
     if (err < 0) {
@@ -1391,6 +1687,7 @@ GeVfb *geVfbBindForDraw(GxmGeCtx *c, uint32_t fbp, uint32_t fbw, uint32_t psm,
     c->in_scene               = 1;
     c->in_scene_owner         = (c->sub_exec_targets != NULL) ? 3 : 2;
     c->scene_draw_count       = 0;
+    c->scene_kicked           = 0;
     c->scene_max_pass         = 0;
     c->scene_clear_only       = 0;
     c->scene_clr_cov_x        = 0.0f;
@@ -1455,19 +1752,23 @@ static int foreign_write_check(GxmGeCtx *c, GeVfb *v)
     return v->foreign == 2;
 }
 
-GeVfb *geVfbFindTexture(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t w, uint32_t h)
+GeVfb *geVfbFindTexture(GxmGeCtx *c, uint32_t vram_off, uint32_t tbw, uint32_t psm)
 {
-    (void)tbw; (void)w; (void)h;
-    uint32_t off = vram_off & PSP_VRAM_MASK;
-    GeVfb *v = vfb_find_by_off(c, off);
+    uint32_t x, y;
+    GeVfb   *v = geVfbFindAround(c, vram_off, tbw, psm, &x, &y);
     if (!v || foreign_write_check(c, v))
         return NULL;
+    c->bound_tex_x = x;
+    c->bound_tex_y = y;
+    if ((x != 0U || y != 0U) && c->sheet_cnt < GE_MAX_SHEETS && !vfb_is_sheet(c, v->vram_off) &&
+        !vfb_is_known_main_off(c, v->vram_off))
+        c->sheets[c->sheet_cnt++] = v->vram_off;
 
     /* Ensure any pending draws into this RTT are flushed before sampling */
     int own_copy = (c->self.active && c->self.vram_off == v->vram_off);
     if (c->in_scene && c->cur_vfb == v && !own_copy)
         geVfbEndSceneSubmit(c);
-    if (v->needs_restore_slot >= 0) {
+    if (v->needs_restore_slot >= 0 && !c->piece.active) {
         if (c->in_scene)
             geVfbEndSceneSubmit(c);
         vfb_ensure_restored_submit(c, v);
@@ -1520,6 +1821,25 @@ void geVfbFetchAlpha(GxmGeCtx *c, GeVfb *v)
         v->alpha_state = GE_ALPHA_SAME;
 }
 
+/*
+ * Target fbp is about to change the stencil. On the PSP every target has one of its own, here it
+ * may be the one another target keeps its alpha in: save that first. Screen buffers taking turns
+ * do not need this, they begin with a clear.
+ */
+void geVfbKeepAlpha(GxmGeCtx *c, uint32_t fbp, uint32_t zbp)
+{
+    uint32_t    off = fbp & PSP_VRAM_MASK;
+    GeDepthBuf *d   = geDepthFind(c, zbp & PSP_VRAM_MASK);
+
+    if (d == NULL || d->stencil_fb == off || d->stencil_fb == GE_EXTENT_ALL)
+        return;
+
+    GeVfb *old = vfb_find_by_off(c, d->stencil_fb);
+    if (old != NULL && old->alpha_zbp == d->zbp_off &&
+        !(vfb_is_known_main_off(c, off) && vfb_is_known_main_off(c, old->vram_off)))
+        geVfbFetchAlpha(c, old);
+}
+
 /* ---- Draws That Sample Their Own Render Target ---- */
 
 /* Such effects are made of a few rectangles; reading more vertices back would be slow */
@@ -1557,7 +1877,48 @@ static void rect_add(GeRectF *r, float x, float y)
     if (y > r->y1) r->y1 = y;
 }
 
+static int copy_is_outdated(const GeSelfCopy *s, const GeRectF *src)
+{
+    for (uint32_t i = 0; i < s->dirty_cnt; ++i) {
+        if (rects_overlap(src, &s->dirty[i]))
+            return 1;
+    }
+    return 0;
+}
+
+/* Strips drawn side by side count as one area. Without room for another, the last one grows */
+static void copy_add_dirty(GeSelfCopy *s, const GeRectF *dst)
+{
+    uint32_t i = 0U;
+
+    while (i < s->dirty_cnt) {
+        GeRectF *d    = &s->dirty[i];
+        int      row  = (d->y0 == dst->y0 && d->y1 == dst->y1 && d->x0 <= dst->x1 && dst->x0 <= d->x1);
+        int      line = (d->x0 == dst->x0 && d->x1 == dst->x1 && d->y0 <= dst->y1 && dst->y0 <= d->y1);
+        if (row || line)
+            break;
+        i++;
+    }
+    if (i == s->dirty_cnt && i < GE_SELF_DIRTY) {
+        s->dirty[s->dirty_cnt++] = *dst;
+        return;
+    }
+    if (i == GE_SELF_DIRTY)
+        i--;
+    rect_add(&s->dirty[i], dst->x0, dst->y0);
+    rect_add(&s->dirty[i], dst->x1, dst->y1);
+}
+
 static const GeRectF s_empty_rect = { 1e9f, 1e9f, -1e9f, -1e9f };
+
+/* The screen copy is about to go: whoever still needs a piece of it gets it now */
+static void screen_piece_settle(GxmGeCtx *c)
+{
+    for (uint32_t i = 0; i < GE_MAX_VFBS; ++i) {
+        if (c->vfbs[i].in_use && c->vfbs[i].needs_restore_slot == GE_RESTORE_PIECE)
+            vfb_ensure_restored_submit(c, &c->vfbs[i]);
+    }
+}
 
 /*
  * Copy the target as it is now: all of a screen buffer, else as far as small passes reach.
@@ -1569,24 +1930,31 @@ static int self_copy_take(GxmGeCtx *c, GeVfb *v)
 
     geVfbEndSceneSubmit(c);
     vfb_ensure_restored_submit(c, v);
+    screen_piece_settle(c);
 
-    if (s->mem != NULL && (s->gxm_w != v->gxm_w || s->gxm_h != v->gxm_h)) {
+    /* One of the screen and one of a small picture may be needed in every frame */
+    uint32_t bytes = v->gxm_w * v->gxm_h * 4U;
+    if (s->mem != NULL && bytes > s->bytes) {
         sceGxmFinish(c->gxm);
         self_copy_free(c);
     }
     if (s->mem == NULL) {
-        uint32_t bytes = v->gxm_w * v->gxm_h * 4U;
-        int      in_cdram;
-        s->mem = alloc_spare_cdram(bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &s->uid);
+        int where;
+        s->mem = alloc_spare_cdram(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &s->uid);
         if (s->mem == NULL)
-            s->mem = alloc_buffer(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &s->uid, &in_cdram);
+            s->mem = alloc_buffer(c, bytes, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &s->uid, &where, GE_BUF_GPU_ONLY);
         if (s->mem == NULL)
             return 0;
+        s->bytes = bytes;
+        s->gxm_w = 0U;
+    }
+    if (s->gxm_w != v->gxm_w || s->gxm_h != v->gxm_h) {
         if (sceGxmColorSurfaceInit(&s->surf, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_TILED,
                                    SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
                                    v->gxm_w, v->gxm_h, v->gxm_w, s->mem) < 0 ||
             sceGxmTextureInitTiled(&s->tex, s->mem, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
                                    v->gxm_w, v->gxm_h, 1U) < 0) {
+            sceGxmFinish(c->gxm);
             self_copy_free(c);
             return 0;
         }
@@ -1595,7 +1963,8 @@ static int self_copy_take(GxmGeCtx *c, GeVfb *v)
     }
 
     SceGxmTexture src = v->tex;
-    sceGxmTextureSetMinFilter(&src, SCE_GXM_TEXTURE_FILTER_POINT);
+    if (v->is_tiled)
+        sceGxmTextureSetMinFilter(&src, SCE_GXM_TEXTURE_FILTER_POINT);
     sceGxmTextureSetMagFilter(&src, SCE_GXM_TEXTURE_FILTER_POINT);
     uint32_t need_x = v->gxm_w;
     uint32_t need_y = v->gxm_h;
@@ -1613,8 +1982,46 @@ static int self_copy_take(GxmGeCtx *c, GeVfb *v)
     s->have_x   = (need_x < v->gxm_w) ? need_x / v->scale : GE_EXTENT_ALL;
     s->have_y   = (need_y < v->gxm_h) ? need_y / v->scale : GE_EXTENT_ALL;
     s->vram_off = v->vram_off;
-    s->valid    = 1;
-    s->dirty    = s_empty_rect;
+    s->valid     = 1;
+    s->dirty_cnt = 0U;
+    return 1;
+}
+
+/*
+ * A block transfer wants a piece of the screen in picture dv. Returns 1 if there is no need to
+ * copy it now. The first one in a frame is copied, as most games do this only once.
+ */
+static int screen_piece_take(GxmGeCtx *c, GeVfb *sv, GeVfb *dv, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    GeScreenPiece *p     = &c->piece;
+    int            again = (p->frame == c->frame_no && p->screen == sv->vram_off && p->picture == dv->vram_off);
+
+    p->frame   = c->frame_no;
+    p->screen  = sv->vram_off;
+    p->picture = dv->vram_off;
+    if (!again || sv == dv || !sv->is_tiled || !geVfbIsMainOff(c, sv->vram_off) || geVfbIsMainOff(c, dv->vram_off) ||
+        sv->psp_fmt != dv->psp_fmt || sv->scale != GE_SCALE_FACTOR || dv->scale != GE_SCALE_FACTOR)
+        return 0;
+
+    GeSelfCopy *s    = &c->self;
+    GeRectF     area = { (float)x, (float)y, (float)(x + w), (float)(y + h) };
+    if (!s->valid || s->vram_off != sv->vram_off || copy_is_outdated(s, &area)) {
+        /* What the picture had before no longer matters */
+        dv->needs_restore_slot = -1;
+        geVfbEndScene(c);
+        if (!self_copy_take(c, sv))
+            return 0;
+    }
+
+    p->x = x;
+    p->y = y;
+    p->w = w;
+    p->h = h;
+    dv->needs_restore_slot = GE_RESTORE_PIECE;
+    dv->last_draw_frame    = c->frame_no;
+    dv->has_ever_drawn     = 1;
+    dv->drawn_this_frame   = 1;
+    dv->scene_count++;
     return 1;
 }
 
@@ -1630,12 +2037,16 @@ void geVfbPrepareSelfRead(GxmGeCtx *c, const GeState *ge, const GeVertex *gpu_v,
     uint32_t psm = ge->regs[GE_CMD_TPSM] & 0xFU;
     uint32_t off = ge->regs[GE_CMD_FBP] & PSP_VRAM_MASK;
 
-    if (!ge_is_psp_vram(tbp) || (tbp & PSP_VRAM_MASK) != off || (tbp & 0x00600000U) != 0U ||
-        (ge->regs[GE_CMD_TMODE] & 1U) != 0U || (psm > GE_PSM_8888 && psm != GE_PSM_T32) ||
+    if (!ge_is_psp_vram(tbp) || (tbp & PSP_VRAM_MASK) < off || (tbp & 0x00600000U) != 0U ||
+        (ge->regs[GE_CMD_TMODE] & 1U) != 0U ||
+        (psm > GE_PSM_8888 && psm != GE_PSM_T32 && !(psm == GE_PSM_T16 && c->piece.frame == c->frame_no)) ||
         i_count > GE_SELF_READ_MAX_IDXS)
         return;
-    GeVfb *v = vfb_find_by_off(c, off);
-    if (v == NULL || !v->is_tiled)
+    uint32_t tex_x, tex_y;
+    GeVfb   *v = geVfbFindAround(c, tbp, ge->regs[GE_CMD_TBW0] & 0x7FFU, psm, &tex_x, &tex_y);
+    int      piece = (v != NULL && v->needs_restore_slot == GE_RESTORE_PIECE && c->piece.picture == v->vram_off &&
+                      c->piece.screen == off && tex_x == 0U && tex_y == 0U);
+    if (!piece && (v == NULL || v->vram_off != off || (!v->is_tiled && !vfb_is_wide(c, off))))
         return;
 
     if (c->sub_exec_targets != NULL)
@@ -1647,7 +2058,7 @@ void geVfbPrepareSelfRead(GxmGeCtx *c, const GeState *ge, const GeVertex *gpu_v,
     GeRectF dst = s_empty_rect;
     for (uint32_t i = 0; i < i_count; ++i) {
         const GeVertex *p = &gpu_v[draw_i[i]];
-        rect_add(&src, p->uv[0],  p->uv[1]);
+        rect_add(&src, p->uv[0] + (float)tex_x, p->uv[1] + (float)tex_y);
         rect_add(&dst, p->pos[0], p->pos[1]);
     }
     if ((ge->regs[GE_CMD_TFILTER] & 0x101U) != 0U) {
@@ -1657,33 +2068,108 @@ void geVfbPrepareSelfRead(GxmGeCtx *c, const GeState *ge, const GeVertex *gpu_v,
         src.y1 += 0.5f;
     }
 
+    if (piece) {
+        /* Within the piece, and no one has to look at the picture itself */
+        if (src.x0 < -0.5f || src.y0 < -0.5f || src.x1 > (float)c->piece.w + 0.5f || src.y1 > (float)c->piece.h + 0.5f)
+            return;
+        copy_add_dirty(&c->self, &dst);
+        c->self.last_frame = c->frame_no;
+        c->self.active     = 1;
+        c->piece.active    = 1;
+        return;
+    }
+
     /* Later strips usually read on: remember how far, so that one copy serves them all */
     if (src.x1 > 0.0f) v->grown_x = max_u32(v->grown_x, (src.x1 < 512.0f) ? (uint32_t)src.x1 + 1U : 512U);
     if (src.y1 > 0.0f) v->grown_y = max_u32(v->grown_y, (src.y1 < 512.0f) ? (uint32_t)src.y1 + 1U : 512U);
 
+    /*
+     * Strips which read each other's results, e.g. through the hidden columns of the screen, need
+     * a scene each: the GPU draws tiles in any order. It is a small one, for their own tiles only.
+     */
     GeSelfCopy *s = &c->self;
+    uint32_t    win[4] = {
+        (dst.x0 > 0.0f) ? (uint32_t)(dst.x0 * (float)v->scale) & ~(SCE_GXM_TILE_SIZEX - 1U) : 0U,
+        (dst.y0 > 0.0f) ? (uint32_t)(dst.y0 * (float)v->scale) & ~(SCE_GXM_TILE_SIZEY - 1U) : 0U,
+        (dst.x1 > 0.0f) ? ge_align_up((uint32_t)__builtin_ceilf(dst.x1 * (float)v->scale), SCE_GXM_TILE_SIZEX) : 0U,
+        (dst.y1 > 0.0f) ? ge_align_up((uint32_t)__builtin_ceilf(dst.y1 * (float)v->scale), SCE_GXM_TILE_SIZEY) : 0U
+    };
+    if (win[2] > v->gxm_w) win[2] = v->gxm_w;
+    if (win[3] > v->gxm_h) win[3] = v->gxm_h;
+    if (win[0] >= win[2] || win[1] >= win[3] || win[2] - win[0] > GE_NATIVE_W || win[3] - win[1] > GE_NATIVE_H)
+        win[2] = 0U;
+
     if (!s->valid || s->vram_off != off || v->grown_x > s->have_x || v->grown_y > s->have_y ||
-        rects_overlap(&src, &s->dirty)) {
+        copy_is_outdated(s, &src)) {
         /* Reading and writing different tiles is safe without a copy */
         const float tile  = (float)(SCE_GXM_TILE_SIZEX / GE_SCALE_FACTOR);
         GeRectF     tiles = {
             __builtin_floorf(dst.x0 / tile) * tile, __builtin_floorf(dst.y0 / tile) * tile,
             __builtin_ceilf(dst.x1 / tile) * tile,  __builtin_ceilf(dst.y1 / tile) * tile
         };
-        if (!rects_meet(&src, &tiles) || !self_copy_take(c, v))
+        if (!rects_meet(&src, &tiles) && (s->valid || s->aparts < 2U || s->vram_off != off)) {
+            s->aparts   = (s->vram_off == off && s->last_frame == c->frame_no) ? s->aparts + 1U : 1U;
+            s->apart    = s->valid && s->vram_off == off;
+            if (s->apart)
+                copy_add_dirty(s, &dst);
+            else
+                s->vram_off = off;
+            s->last_frame = c->frame_no;
+            __builtin_memcpy(c->bind_win, win, sizeof(win));
+            return;
+        }
+        if (!self_copy_take(c, v))
             return;
     }
 
-    rect_add(&s->dirty, dst.x0, dst.y0);
-    rect_add(&s->dirty, dst.x1, dst.y1);
+    copy_add_dirty(s, &dst);
+    if (s->aparts != 0U && s->last_frame == c->frame_no)
+        __builtin_memcpy(c->bind_win, win, sizeof(win));
+    else
+        s->aparts = 0U;
     s->active     = 1;
     s->last_frame = c->frame_no;
 }
 
-/* What to sample for target v */
-const SceGxmTexture *geVfbTexture(const GxmGeCtx *c, const GeVfb *v)
+/*
+ * What to sample for the w x h picture at bound_tex_x, bound_tex_y in target v. scale is the size
+ * of the picture / the size of what is returned.
+ *
+ * Blurs keep many small pictures next to each other in one target and read a little beyond the
+ * edge of each, where the PSP repeats the last pixel. A view of just that picture does the same.
+ * It takes a linear target: those found to hold several pictures become that, see vfb_create().
+ */
+SceGxmTexture geVfbTexture(GxmGeCtx *c, const GeVfb *v, uint32_t w, uint32_t h, float scale[2])
 {
-    return (c->self.active && c->self.vram_off == v->vram_off) ? &c->self.tex : &v->tex;
+    scale[0] = (float)w / (float)v->psp_w;
+    scale[1] = (float)h / (float)v->psp_h;
+    if (c->piece.active && c->piece.picture == v->vram_off) {
+        scale[0]       = (float)(w * GE_SCALE_FACTOR) / (float)c->self.gxm_w;
+        scale[1]       = (float)(h * GE_SCALE_FACTOR) / (float)c->self.gxm_h;
+        c->bound_tex_x = c->piece.x;
+        c->bound_tex_y = c->piece.y;
+        return c->self.tex;
+    }
+    if (c->self.active && c->self.vram_off == v->vram_off)
+        return c->self.tex;
+    if (v->is_tiled || !vfb_is_sheet(c, v->vram_off))
+        return v->tex;
+
+    uint32_t      x     = c->bound_tex_x;
+    uint32_t      y     = c->bound_tex_y;
+    uint32_t      pic_w = (w < v->psp_w - x) ? w : v->psp_w - x;
+    uint32_t      pic_h = (h < v->psp_h - y) ? h : v->psp_h - y;
+    uint32_t     *at    = (uint32_t *)v->mem + (y * v->gxm_stride + x) * v->scale;
+    SceGxmTexture view;
+    if (sceGxmTextureInitLinearStrided(&view, at, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                                       pic_w * v->scale, pic_h * v->scale, v->gxm_stride * 4U) < 0)
+        return v->tex;
+    sceGxmTextureSetMagFilter(&view, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    scale[0]       = (float)w / (float)pic_w;
+    scale[1]       = (float)h / (float)pic_h;
+    c->bound_tex_x = 0U;
+    c->bound_tex_y = 0U;
+    return view;
 }
 
 /* ---- XSTART Block Transfer (RAM->VRAM, VRAM->VRAM, VRAM->RAM) ---- */
@@ -1702,7 +2188,7 @@ static int lookup_pic_alloc(GxmGeCtx *c, GeLookupPic *p, uint32_t w, uint32_t h)
     int      in_cdram;
 
     p->mem = alloc_buffer(c, (gw * gh + GE_LOOKUP_PALS * 256U) * 4U, SCE_GXM_COLOR_SURFACE_ALIGNMENT,
-                          &p->uid, &in_cdram);
+                          &p->uid, &in_cdram, 0);
     if (p->mem == NULL)
         return 0;
     return sceGxmColorSurfaceInit(&p->surf, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR, SCE_GXM_COLOR_SURFACE_TILED,
@@ -1867,6 +2353,7 @@ static void upload_ram_rect_to_vfb(GxmGeCtx *c, GeVfb *dst,
                          0.0f, 0.0f, 1.0f, 1.0f);
 
     dst->last_draw_frame   = c->frame_no;
+    dst->scene_count++;
     dst->drawn_this_frame  = 1;
     dst->has_ever_drawn    = 1;
     dst->dirty_for_present = 1;
@@ -2020,7 +2507,7 @@ static int ram_copy_alloc(GxmGeCtx *c, GeRamCopy *r, uint32_t scale)
     uint32_t gh = ge_align_up(r->h * scale, SCE_GXM_TILE_SIZEY);
     int      in_cdram;
 
-    r->mem = alloc_buffer(c, gw * gh * 4U, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &r->uid, &in_cdram);
+    r->mem = alloc_buffer(c, gw * gh * 4U, SCE_GXM_COLOR_SURFACE_ALIGNMENT, &r->uid, &in_cdram, 0);
     if (r->mem == NULL)
         return 0;
     r->scale = scale;
@@ -2185,6 +2672,38 @@ void geVramShadowCommitOverlays(GxmGeCtx *c)
     geVramShadowCommitRange(c, 0U, PSP_VRAM_SIZE);
 }
 
+/* Only a few engines move data around in a way that needs this */
+static int xstart_slab_ready(GxmGeCtx *c)
+{
+    if (c->xstart_slab != NULL || c->xstart_slab_failed)
+        return c->xstart_slab != NULL;
+
+    void  *mem = NULL;
+    SceUID uid = sceKernelAllocMemBlock("GxmGeSlab", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, GE_XSTART_SLAB_SIZE, NULL);
+    if (uid >= 0 && sceKernelGetMemBlockBase(uid, &mem) < 0) {
+        sceKernelFreeMemBlock(uid);
+        uid = -1;
+    }
+    c->xstart_slab_failed = (uid < 0);
+    c->xstart_slab_uid    = uid;
+    c->xstart_slab        = (uid >= 0) ? (uint8_t *)mem : NULL;
+    return c->xstart_slab != NULL;
+}
+
+/* Something was written to [off, end) of video memory: from PSP address ram on, or 0 */
+static void stream_block_note(GxmGeCtx *c, uint32_t off, uint32_t end, uint32_t ram)
+{
+    for (uint32_t i = 0; i < GE_STREAM_BLOCKS; ++i) {
+        GeStreamBlock *b = &c->streams[i];
+        if (b->off < end && b->end > off)
+            b->frame = 0U;
+    }
+    if (ram != 0U) {
+        GeStreamBlock *b = &c->streams[c->stream_next++ % GE_STREAM_BLOCKS];
+        *b = (GeStreamBlock){ off, end, ram, c->frame_no + 1U };
+    }
+}
+
 /* Mirror raw GE XSTART / DMAC writes into c->vram_shadow (or zero-stall xstart_slab!) */
 static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t src_limit,
                                   uint32_t sbw, uint32_t sx, uint32_t sy,
@@ -2207,6 +2726,13 @@ static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t
     uint32_t pmask       = (0xFFFFFFFFU >> (31U - p1)) & (0xFFFFFFFFU << p0);
     uint32_t total_bytes = row_bytes * h;
 
+    uint32_t whole = (sbw == w && dbw == w && sx == 0U && dx == 0U);
+    uint32_t ram   = (uint32_t)(uintptr_t)src_base - c->ram_vaddr_bias;
+    if (!allow_overlay || !whole || !c->ram_cached_ok || (ram - PSP_RAM_BASE) >= (PSP_RAM_END - PSP_RAM_BASE) ||
+        (sy + h) * row_bytes > src_limit)
+        ram = 0U;
+    stream_block_note(c, first_off, span_end, (ram != 0U) ? ram + sy * row_bytes : 0U);
+
     /*
      * Zero-copy XSTART overlay path:
      * Streaming engines (e.g. GoW) push ~2 MiB/frame of vertices and mini display
@@ -2228,7 +2754,7 @@ static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t
             const uint8_t *ov_ptr = src_base + soff;
             int            direct = (c->ram_cached_ok &&
                                      (((uint32_t)(uintptr_t)ov_ptr ^ first_off) & 3U) == 0U);
-            if (n > 0U && (direct || c->xstart_slab != NULL)) {
+            if (n > 0U && (direct || xstart_slab_ready(c))) {
                 if (c->xstart_ov_cnt + 2U >= GE_XSTART_MAX_OVS)
                     geVramShadowCommitOverlays(c);
 
@@ -2275,6 +2801,8 @@ static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t
                     }
                 }
 
+                geVramPagesAuthored(c, pmask, 1);
+                geVramRangeWritten(c, ns, ne);
                 c->xstart_ov[cnt].off = ns;
                 c->xstart_ov[cnt].end = ne;
                 c->xstart_ov[cnt].ptr = ov_ptr;
@@ -2285,7 +2813,6 @@ static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t
                 c->xov_fast_ptr       = ov_ptr;
 
                 c->vram_page_valid         |= pmask;
-                c->vram_xstart_pages       |= pmask;
                 c->vram_bounced_this_frame |= pmask;
 
                 if (ge_is_psp_vram(c->ge.clut_cbp)) {
@@ -2315,6 +2842,9 @@ static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t
     /* Bounce any uninitialized sibling bytes in partially overwritten 64 KiB pages first */
     if ((c->vram_page_valid & pmask) != pmask)
         (void)gePspDataPtr(c, PSP_VRAM_BASE + first_off, span_end - first_off, NULL);
+    geVramPagesAuthored(c, pmask, 1);
+    if (dbw == w)
+        geVramRangeWritten(c, first_off, span_end);
 
     /* Fast single-memcpy path for contiguous linear XSTART blocks (e.g. 128x196 vertex/DL DMAs!) */
     if (sbw == w && dbw == w && sx == 0U && dx == 0U &&
@@ -2338,13 +2868,14 @@ static void vram_shadow_copy_rect(GxmGeCtx *c, const uint8_t *src_base, uint32_t
                 n = src_limit - soff;
             if (dcur + n > PSP_VRAM_SIZE)
                 n = PSP_VRAM_SIZE - dcur;
-            if (n > 0U)
+            if (n > 0U) {
                 sceClibMemcpy(c->vram_shadow + dcur, src_base + soff, n);
+                geVramRangeWritten(c, dcur, dcur + n);
+            }
         }
     }
 
     c->vram_page_valid         |= pmask;
-    c->vram_xstart_pages       |= pmask;
     c->vram_bounced_this_frame |= pmask;
     if ((c->vram_tex_pages & pmask) != 0U)
         geTexCacheInvalidateVramRange(c, first_off, span_end - first_off);
@@ -2411,6 +2942,9 @@ void geVfbHandleXstart(GxmGeCtx *c, uint32_t xstart_arg)
         uint32_t doff = dst_addr & PSP_VRAM_MASK;
         GeVfb   *sv   = vfb_find_by_off(c, soff);
         GeVfb   *dv   = vfb_find_by_off(c, doff);
+        if (sv && dv && dx == 0U && dy == 0U && w < sv->psp_w && sbw == sv->psp_stride && psp_fmt == sv->psp_fmt &&
+            bpp == ((psp_fmt == GE_PSM_8888) ? 4U : 2U) && screen_piece_take(c, sv, dv, sx, sy, w, h))
+            return;
         if (sv || dv) {
             geVfbEndScene(c);
             if (!dv && sv)
@@ -2436,6 +2970,7 @@ void geVfbHandleXstart(GxmGeCtx *c, uint32_t xstart_arg)
                                  (float)(dx + w) * ds, (float)(dy + h) * ds,
                                  u0, v0, u1, v1);
             dv->last_draw_frame   = c->frame_no;
+            dv->scene_count++;
             dv->drawn_this_frame  = 1;
             dv->has_ever_drawn    = 1;
             dv->dirty_for_present = 1;
@@ -2476,6 +3011,7 @@ void geVfbHandleXstart(GxmGeCtx *c, uint32_t xstart_arg)
                                  (float)sx * iw, (float)sy * ih,
                                  (float)(sx + w) * iw, (float)(sy + h) * ih);
             back->last_draw_frame   = c->frame_no;
+            back->scene_count++;
             back->drawn_this_frame  = 1;
             back->has_ever_drawn    = 1;
             back->dirty_for_present = 1;
@@ -2579,6 +3115,7 @@ void geVfbHandleDmacToVram(GxmGeCtx *c, uint32_t dst_vram, uint32_t src_ram, uin
             if ((c->vram_page_valid & pmask) != pmask)
                 (void)gePspDataPtr(c, PSP_VRAM_BASE + off, n, NULL);
             sceClibMemcpy(c->vram_shadow + off, sp, n);
+            stream_block_note(c, off, off + n, 0U);
             c->vram_page_valid         |= pmask;
             c->vram_bounced_this_frame |= pmask;
             if ((c->vram_tex_pages & pmask) != 0U)
@@ -2720,7 +3257,8 @@ static void present_single_buffer(GxmGeCtx *c, GeVfb *v)
     if (!v->dirty_for_present || v->gxm_w != GE_NATIVE_W || v->gxm_h != GE_NATIVE_H ||
         v->vram_off != (s->live_fb_topaddr & PSP_VRAM_MASK) || s->live_fb_topaddr == 0U ||
         c->present_notif[0] == NULL ||
-        sceKernelGetProcessTimeWide() - c->last_disp_set_us <= GE_SINGLE_FB_US)
+        sceKernelGetProcessTimeWide() - c->last_disp_set_us <= GE_SINGLE_FB_US ||
+        sceKernelGetProcessTimeWide() - c->last_flip_us <= GE_NO_FLIPS_US)
         return;
 
     uint32_t slot = pick_oldest_present_slot(c);
@@ -2769,6 +3307,8 @@ void geVfbPresentDisplay(GxmGeCtx *c, uint32_t disp_top, uint32_t disp_stride,
         return;
     }
 
+    if (disp_top != c->last_disp_top)
+        c->last_flip_us = sceKernelGetProcessTimeWide();
     c->last_disp_top = disp_top;
 
     uint32_t off = disp_top & PSP_VRAM_MASK;

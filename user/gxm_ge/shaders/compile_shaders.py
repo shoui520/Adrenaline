@@ -40,19 +40,22 @@ SHADERS = [
 # Texture coordinate sources of ge_v_3d_lit.cg; mirrors GE_VP_TG_SOURCES in ge_internal.h
 TGSRC_COUNT = 6
 
+# Colour formats of ge_vcolour.cgh; mirrors GeRawColour in ge_internal.h
+COLFMT_COUNT = 4
+
 # Light counts of ge_v_3d_lit.cg; mirrors GE_VP_LIT_CLASSES in ge_internal.h
 LIT_COUNTS = [0, 1, 2, 4]
 
 # (field, bit shift) layout of a fragment variant key; mirrors GE_FVAR_KEY() in ge_internal.h
-FVAR_FIELDS = [("KIND", 0), ("TEX", 3), ("REPL", 4), ("TCC", 5), ("CD2", 6), ("LVL", 7), ("ASC", 9), ("ATE", 10)]
+FVAR_FIELDS = [("KIND", 0), ("TEX", 3), ("REPL", 4), ("TCC", 5), ("CD2", 6), ("LVL", 7), ("ASC", 9), ("ATE", 10), ("PROJ", 12), ("ADD", 13)]
 
 
 def frag_variants():
     """Every fragment variant reachable from select_frag_variant() in ge_parser.c."""
     out = []
 
-    def add(kind, tex, repl, tcc, cd2, lvl, asc, ate):
-        out.append(dict(KIND=kind, TEX=tex, REPL=repl, TCC=tcc, CD2=cd2, LVL=lvl, ASC=asc, ATE=ate))
+    def add(kind, tex, repl, tcc, cd2, lvl, asc, ate, proj=0, tfadd=0):
+        out.append(dict(KIND=kind, TEX=tex, REPL=repl, TCC=tcc, CD2=cd2, LVL=lvl, ASC=asc, ATE=ate, PROJ=proj, ADD=tfadd))
 
     for lvl in range(3):
         for asc in range(2):
@@ -65,6 +68,13 @@ def frag_variants():
                     add(0, 1, repl, tcc, cd2, lvl, 1, 0)
                     add(1, 1, repl, tcc, cd2, lvl, 0, 0)
                     add(2, 1, repl, tcc, cd2, lvl, 0, 0)
+                    add(2, 1, repl, tcc, cd2, lvl, 1, 0)
+                    if lvl < 2:
+                        for kind, asc in ((0, 0), (1, 0), (2, 0), (2, 1)):
+                            add(kind, 1, repl, tcc, cd2, lvl, asc, 0, 1)
+                    if repl == 0:
+                        for kind, asc in ((0, 0), (0, 1), (1, 0), (2, 0), (2, 1)):
+                            add(kind, 1, 0, tcc, cd2, lvl, asc, 0, 0, 1)
                 add(3, 1, repl, tcc, cd2, 0, 0, 1)
             add(4, 1, repl, tcc, 0, 0, 0, 1)
     for repl in range(2):
@@ -74,6 +84,9 @@ def frag_variants():
                     add(5, 1, repl, tcc, 0, lvl, asc, 0)
             add(6, 1, repl, tcc, 0, 0, 0, 0)
             add(7, 1, repl, tcc, 0, 0, 0, 0)
+            if repl == 0:
+                add(7, 1, 0, tcc, 0, 0, 0, 0, 0, 1)
+                add(11, 1, 0, tcc, 0, 0, 0, 0, 0, 1)
     for repl in range(2):
         for cd2 in range(2):
             add(3, 1, repl, 0, cd2, 0, 0, 0)
@@ -82,9 +95,12 @@ def frag_variants():
         add(8, 1, repl, 0, 0, 0, 0, 0)
         for tcc in range(2):
             for asc in range(2):
-                add(9, 1, repl, tcc, 0, 0, asc, 0)
-    for tcc in range(2):
-        add(10, 1, 0, tcc, 0, 0, 0, 0)
+                for cd2 in range(2):
+                    for ate in range(2):
+                        add(9, 1, repl, tcc, cd2, 0, asc, ate)
+        for cd2 in range(2):
+            for tcc in range(2):
+                add(10, 1, repl, tcc, cd2, 0, 0, 0)
     for repl in range(2):
         for tcc in range(2):
             add(11, 1, repl, tcc, 0, 0, 0, 0)
@@ -93,6 +109,14 @@ def frag_variants():
         for tcc in range(2):
             add(13, 1, repl, tcc, 0, 0, 1, 0)
         add(14, 1, repl, 0, 0, 0, 0, 0)
+    for lvl in range(3):
+        for ate in range(2):
+            for mix in range(2):
+                add(15, 0, 0, 0, 0, lvl, 0, ate, 0, mix)
+                for repl in range(2):
+                    for tcc in range(2):
+                        for cd2 in range(2):
+                            add(15, 1, repl, tcc, cd2, lvl, 0, ate, 0, mix)
     return out
 
 
@@ -202,6 +226,12 @@ def main() -> int:
     for i, (src, defs) in enumerate(clip_vars):
         jobs.append((f"g_ge_v_clip_{i}_gxp", src, "sce_vp_psp2", "main", defs))
 
+    # For vertices in PSP memory: plain ones, then with exact scissor planes
+    raw_vars = [("ge_v_3d_unlit.cg", dict(COLFMT=fmt)) for fmt in range(COLFMT_COUNT)]
+    raw_vars += [("ge_v_3d_lit.cg", dict(TGSRC=0, NL=0, CLIP=1, COLFMT=fmt)) for fmt in range(COLFMT_COUNT)]
+    for i, (src, defs) in enumerate(raw_vars):
+        jobs.append((f"g_ge_v_raw_{i}_gxp", src, "sce_vp_psp2", "main", defs))
+
     fvars = sorted(frag_variants(), key=variant_key)
     for defs in fvars:
         jobs.append((f"g_ge_f_var_{variant_key(defs):03x}_gxp", "ge_f_var.cg", "sce_fp_psp2", "main", defs))
@@ -246,6 +276,11 @@ def main() -> int:
     lines.append("/* Exact-scissor twins of the lit programs above, then of the 2D program */")
     lines.append(f"static const uint8_t * const g_ge_v_clip_vars[{len(clip_vars)}] = {{")
     lines += [f"\tg_ge_v_clip_{i}_gxp," for i in range(len(clip_vars))]
+    lines += ["};", ""]
+
+    lines.append("/* Unlit programs for PSP vertices, indexed by colour format. The second half has exact scissor planes */")
+    lines.append(f"static const uint8_t * const g_ge_v_raw_vars[{len(raw_vars)}] = {{")
+    lines += [f"\tg_ge_v_raw_{i}_gxp," for i in range(len(raw_vars))]
     lines += ["};", ""]
 
     lines.append("/* Specialized fragment programs (key layout: GE_FVAR_KEY in ge_internal.h) */")

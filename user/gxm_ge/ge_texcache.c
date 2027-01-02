@@ -646,7 +646,7 @@ int geTexCacheInit(GxmGeCtx *c)
         geBootLog("[gxm_ge] only %u of %u texture blocks\n",
                   (unsigned)c->tex_pool_blocks, (unsigned)GE_TEX_BLOCKS);
     c->dummy_white = (uint32_t *)geGpuAlloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
-                                            4096U, 64,
+                                            8192U, 64,
                                             SCE_GXM_MEMORY_ATTRIB_READ,
                                             &c->dummy_uid);
     if (c->tex_pool_blocks == 0U || !c->dummy_white)
@@ -791,8 +791,8 @@ static inline uint32_t vram_page_mask_for(uint32_t tbp, uint32_t len)
     return m;
 }
 
-/* What each 8-bit index gives */
-static void read_palette(GxmGeCtx *c, GeState *ge, uint32_t pal[256])
+/* What each 8-bit value gives, once its lowest `drop` bits are left out */
+static void read_palette(GxmGeCtx *c, GeState *ge, uint32_t drop, uint32_t pal[256])
 {
     /* Mask and offset are applied here, so that the fragment program does not have to */
     uint32_t clut  = ge->regs[GE_CMD_CLUT];
@@ -801,18 +801,18 @@ static void read_palette(GxmGeCtx *c, GeState *ge, uint32_t pal[256])
 
     geClutMaterialize(c, ge);
     for (uint32_t i = 0; i < 256U; ++i)
-        pal[i] = clut_read_entry(ge, clut & 0x3U, (i & mask) | start);
+        pal[i] = clut_read_entry(ge, clut & 0x3U, ((i >> drop) & mask) | start);
 }
 
 /* The same as a 256 x 1 texture, for lookups in the fragment program */
-static int bind_palette_texture(GxmGeCtx *c, GeState *ge)
+static int bind_palette_texture(GxmGeCtx *c, GeState *ge, uint32_t drop)
 {
     uint32_t  pool_off = 0U;
     uint32_t *pal      = (uint32_t *)tex_pool_alloc(c, 256U * sizeof(uint32_t), &pool_off);
     if (pal == NULL)
         return 0;
 
-    read_palette(c, ge, pal);
+    read_palette(c, ge, drop, pal);
     if (sceGxmTextureInitLinear(&c->bound_palette, pal, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
                                 256U, 1U, 0U) < 0)
         return 0;
@@ -837,7 +837,7 @@ static int resolve_depth_texture(GxmGeCtx *c, GeState *ge, uint32_t zbp_off, uin
                                  SceGxmTexture *out_tex, float out_rtt_uv_scale[2])
 {
     GeDepthBuf *d = geDepthFind(c, zbp_off);
-    if (d == NULL || !bind_palette_texture(c, ge))
+    if (d == NULL || !bind_palette_texture(c, ge, 0U))
         return 0;
 
     /* Depth only reaches memory when its scene ends */
@@ -891,23 +891,26 @@ static int resolve_indexed_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint32
                                   uint32_t w, uint32_t h,
                                   SceGxmTexture *out_tex, float out_rtt_uv_scale[2])
 {
-    if (((ge->regs[GE_CMD_CLUT] >> 2) & 7U) != 0U)
-        return 0;   /* bits of two channels */
+    /* The index may be just a part of the channel, but not reach into the next one */
+    uint32_t clut  = ge->regs[GE_CMD_CLUT];
+    uint32_t drop  = (clut >> 2) & 7U;
+    int      alpha = (((clut >> 5) & 3U) == 3U);
+    if (!alpha && (((clut >> 8) & 0xFFU) << drop) > 0xFFU)
+        return 0;
 
-    GeVfb *v = geVfbFindTexture(c, tbp, tbw, w, h);
-    if (v == NULL || v->psp_fmt != GE_PSM_8888 || !bind_palette_texture(c, ge))
+    GeVfb *v = geVfbFindTexture(c, tbp, tbw, GE_PSM_T32);
+    if (v == NULL || v->psp_fmt != GE_PSM_8888 || !bind_palette_texture(c, ge, drop))
         return 0;
 
     c->bound_tex_lookup = GE_FVK_INDEX;
-    if (((ge->regs[GE_CMD_CLUT] >> 5) & 3U) == 3U &&
-        stencil_texture(c, ge, v, w, h, out_tex, out_rtt_uv_scale))
+    if (alpha && stencil_texture(c, ge, v, w, h, out_tex, out_rtt_uv_scale))
         return 1;
 
-    *out_tex = *geVfbTexture(c, v);
+    *out_tex = geVfbTexture(c, v, w, h, out_rtt_uv_scale);
     if (v->is_tiled)
         set_point_clamp(out_tex);
-    out_rtt_uv_scale[0] = (float)w / (float)v->psp_w;
-    out_rtt_uv_scale[1] = (float)h / (float)v->psp_h;
+    else
+        sceGxmTextureSetMagFilter(out_tex, SCE_GXM_TEXTURE_FILTER_POINT);
     return 1;
 }
 
@@ -916,30 +919,30 @@ static int resolve_indexed_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint32
  * its outlines from a 5650 picture that way, and its shadows from single bits of a 4444 one.
  */
 static int resolve_indexed16_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint32_t tbw,
+                                    uint32_t clut,
                                     uint32_t w, uint32_t h,
                                     SceGxmTexture *out_tex, float out_rtt_uv_scale[2])
 {
-    GeVfb *v = geVfbFindTexture(c, tbp, tbw, w, h);
-    if (v == NULL || !v->has_ever_drawn)
+    GeVfb *v = geVfbFindTexture(c, tbp, tbw, GE_PSM_T16);
+    if (v == NULL || !v->has_ever_drawn || c->bound_tex_x != 0U || c->bound_tex_y != 0U)
         return 0;
 
     if (v->psp_fmt == GE_PSM_8888)
         return 0;
 
     /* Alpha alone works, but nothing was seen to look at it together with a colour */
-    uint32_t clut     = ge->regs[GE_CMD_CLUT];
     uint32_t bits     = ((clut >> 8) & 0xFFU) << ((clut >> 2) & 0x1FU);
     int      by_alpha = ge_lookup16_by_alpha(clut, v->psp_fmt);
     if (by_alpha)
         geVfbFetchAlpha(c, v);
-    else if ((bits & ge_alpha_bits(v->psp_fmt)) != 0U)
+    else if ((bits & ge_alpha_bits(v->psp_fmt)) != 0U && c->bound_tex_byte == 0U)
         return 0;
 
     /* To write alpha, a lookup while drawing is good enough and needs no scene of its own */
     int to_alpha = by_alpha && ge_alpha_as_blue(ge) != 0U;
-    if (!to_alpha && w <= GE_LOOKUP_SIZE && h <= GE_LOOKUP_SIZE && w <= v->psp_w && h <= v->psp_h) {
+    if (!to_alpha && !c->piece.active && w <= GE_LOOKUP_SIZE && h <= GE_LOOKUP_SIZE && w <= v->psp_w && h <= v->psp_h) {
         uint32_t pal[256];
-        read_palette(c, ge, pal);
+        read_palette(c, ge, 0U, pal);
         const SceGxmTexture *pic = geVfbLookupPicture(c, v, w, h, clut, pal);
         if (pic != NULL) {
             *out_tex = *pic;
@@ -947,24 +950,27 @@ static int resolve_indexed16_target(GxmGeCtx *c, GeState *ge, uint32_t tbp, uint
             return 1;
         }
     }
-    if (!bind_palette_texture(c, ge))
+    if (!bind_palette_texture(c, ge, 0U))
         return 0;
 
-    *out_tex = *geVfbTexture(c, v);
+    *out_tex = geVfbTexture(c, v, w, h, out_rtt_uv_scale);
     if (by_alpha)
         sceGxmTextureSetFormat(out_tex, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_BGRA);
     if (v->is_tiled)
         set_point_clamp(out_tex);
     else
         sceGxmTextureSetMagFilter(out_tex, SCE_GXM_TEXTURE_FILTER_POINT);
-    out_rtt_uv_scale[0]  = (float)w / (float)v->psp_w;
-    out_rtt_uv_scale[1]  = (float)h / (float)v->psp_h;
     c->bound_tex_lookup  = GE_FVK_INDEX16;
     c->bound_tex_fmt     = v->psp_fmt;
+    c->bound_tex_clut    = clut;
     c->bound_tex_area[0] = (w < v->psp_w) ? w * v->scale : v->gxm_w;
     c->bound_tex_area[1] = (h < v->psp_h) ? h * v->scale : v->gxm_h;
-    c->bound_tex_area[2] = v->gxm_w;
-    c->bound_tex_area[3] = v->gxm_h;
+    c->bound_tex_area[2] = sceGxmTextureGetWidth(out_tex);
+    c->bound_tex_area[3] = sceGxmTextureGetHeight(out_tex);
+    if (c->piece.active) {
+        c->bound_tex_area[0] = (c->piece.x + c->piece.w) * v->scale;
+        c->bound_tex_area[1] = (c->piece.y + c->piece.h) * v->scale;
+    }
     return 1;
 }
 
@@ -975,6 +981,8 @@ void geTexCacheResolve(GxmGeCtx *c, GeState *ge, SceGxmTexture *out_tex,
     *out_tex            = c->dummy_tex;
     c->bound_tex_min_alpha = 0U;
     c->bound_tex_lookup = 0U;
+    c->bound_tex_x      = 0U;
+    c->bound_tex_y      = 0U;
     out_rtt_uv_scale[0] = 1.0f;
     out_rtt_uv_scale[1] = 1.0f;
 
@@ -997,21 +1005,30 @@ void geTexCacheResolve(GxmGeCtx *c, GeState *ge, SceGxmTexture *out_tex,
     uint32_t is_dxt  = (psm >= GE_PSM_DXT1 && psm <= GE_PSM_DXT5) ? 1U : 0U;
     uint32_t eff_swz = (is_dxt || tbw == 0U) ? 0U : swz;
 
+    /*
+     * Rows are at least 16 bytes apart. A texture that is wider than its rows reads on into the
+     * next ones: that is how a few bytes of noise become film grain.
+     */
+    uint32_t min_tbw = is_dxt ? 0U : 128U / psm_bits_per_pixel(psm);
+    int      narrow  = 0;
+    if (tbw != 0U && tbw < min_tbw && (eff_swz == 0U || psm == GE_PSM_T4 || psm == GE_PSM_T8)) {
+        tbw    = min_tbw;
+        narrow = (tbw < w);
+    }
+
     /* 1. Render-To-Texture (VRAM) fast path -> sample native 2x VFB directly!
      *    Only linear direct-color formats can be hardware-rendered VFBs. */
     int is_vram_tex = ge_is_psp_vram(tbp) ? 1 : 0;
     if (is_vram_tex && !eff_swz && !is_dxt && psm <= GE_PSM_8888) {
-        GeVfb *rtt = geVfbFindTexture(c, tbp, tbw, w, h);
+        GeVfb *rtt = geVfbFindTexture(c, tbp, tbw, psm);
         if (rtt != NULL) {
             /* TFUNC bit 8: the alpha of the texture counts */
             if (psm != GE_PSM_5650 && ((ge->regs[GE_CMD_TFUNC] >> 8) & 1U) != 0U &&
                 (ge->regs[GE_CMD_FBP] & PSP_VRAM_MASK) != rtt->vram_off)
                 geVfbFetchAlpha(c, rtt);
-            SceGxmTexture t = *geVfbTexture(c, rtt);
+            SceGxmTexture t = geVfbTexture(c, rtt, w, h, out_rtt_uv_scale);
             apply_psp_sampler(&t, ge, !rtt->is_tiled);
-            *out_tex            = t;
-            out_rtt_uv_scale[0] = (float)w / (float)rtt->psp_w;
-            out_rtt_uv_scale[1] = (float)h / (float)rtt->psp_h;
+            *out_tex = t;
             return;
         }
     }
@@ -1039,8 +1056,19 @@ void geTexCacheResolve(GxmGeCtx *c, GeState *ge, SceGxmTexture *out_tex,
         return;
 
     if (is_vram_tex && psm == GE_PSM_T16 && !eff_swz &&
-        resolve_indexed16_target(c, ge, tbp, tbw, w, h, out_tex, out_rtt_uv_scale))
+        resolve_indexed16_target(c, ge, tbp, tbw, ge->regs[GE_CMD_CLUT], w, h, out_tex, out_rtt_uv_scale))
         return;
+
+    /* One byte of every pixel of a 16-bit target, which is twice as wide when read as bytes */
+    if (is_vram_tex && psm == GE_PSM_T8 && !eff_swz && c->bound_tex_byte != 0U) {
+        uint32_t clut = ge->regs[GE_CMD_CLUT] + ((c->bound_tex_byte == 2U) ? (8U << 2) : 0U);
+        if (resolve_indexed16_target(c, ge, tbp, tbw / 2U, clut, w / 2U, h, out_tex, out_rtt_uv_scale))
+            return;
+    }
+
+    /* Not a target after all */
+    c->bound_tex_x = 0U;
+    c->bound_tex_y = 0U;
 
     uint32_t bpp        = psm_bits_per_pixel(psm);
     uint32_t eff_tbw    = (tbw == 0U) ? w : tbw;
@@ -1061,9 +1089,9 @@ void geTexCacheResolve(GxmGeCtx *c, GeState *ge, SceGxmTexture *out_tex,
         src_bytes = sbw * bh * blkb;
     } else if (eff_swz) {
         uint32_t swz_row_blk = (src_stride >> 4) ? (src_stride >> 4) : 1U;
-        src_bytes = ((h + 7U) >> 3) * swz_row_blk * 128U;
+        src_bytes = ((h + 7U) >> 3) * swz_row_blk * 128U + (narrow ? ((w * bpp) >> 7) * 128U : 0U);
     } else {
-        src_bytes = src_stride * h;
+        src_bytes = src_stride * h + (narrow ? ((w * bpp) >> 3) : 0U);
     }
 
     /* Pull any Allegrex DMAC/CPU eDRAM dirty bits into our local bounce validity */
@@ -1295,7 +1323,7 @@ search_ways:
     c->tex_tags[pick] = tag;
 
     uint32_t dst_st  = ge_align_up(w, 8U);
-    uint32_t valid_w = (eff_tbw < w) ? eff_tbw : w;
+    uint32_t valid_w = (eff_tbw < w && !narrow) ? eff_tbw : w;
 
     /* 3a. Zero-copy direct from GPU-mapped uncached PSP RAM (0x70000000) for static unswizzled direct color */
     if (!was_dynamic && !is_vram_tex && !ge_is_psp_spad(tbp) && !eff_swz && tbw >= w &&
@@ -1413,7 +1441,8 @@ search_ways:
             e->pool_off  = pool_off;
             e->pool_size = total;
         }
-    } else if ((psm == GE_PSM_T8 || psm == GE_PSM_T4) && c->tex_compact && tbw != 0U && copy_h >= h && valid_w >= w) {
+    } else if ((psm == GE_PSM_T8 || psm == GE_PSM_T4) && c->tex_compact && !narrow && tbw != 0U && copy_h >= h &&
+               valid_w >= w) {
         int lowest = make_compact_texture(c, ge, e, dec_src, src_stride, psm, w, h, eff_swz != 0U);
         init_rc    = (lowest >= 0) ? 0 : -1;
         min_a      = (lowest >= 0) ? (uint32_t)lowest : 0U;

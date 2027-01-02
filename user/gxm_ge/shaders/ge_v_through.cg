@@ -44,7 +44,7 @@ struct GeVertOut {
 
 /* uScreen: (2.0/psp_w, 2.0/psp_h, z_enable, 0.0) */
 uniform float4 uScreen;
-/* uUvScaleOff: (rtt_sx/tex_w, rtt_sy/tex_h, 0.0, 0.0) */
+/* uUvScaleOff: (rtt_sx/tex_w, rtt_sy/tex_h, offset of the picture in its target) */
 uniform float4 uUvScaleOff;
 
 GeVertOut main(GeVertIn input)
@@ -66,8 +66,8 @@ GeVertOut main(GeVertIn input)
     }
 
     o.pos     = float4(sx, sy, sz, 1.0f);
-    o.texProj = float3(input.uv.x * uUvScaleOff.x,
-                       input.uv.y * uUvScaleOff.y,
+    o.texProj = float3(input.uv.x * uUvScaleOff.x + uUvScaleOff.z,
+                       input.uv.y * uUvScaleOff.y + uUvScaleOff.w,
                        1.0f);
     o.col     = input.col;
     o.specFog = float4(0.0f, 0.0f, 0.0f, 1.0f);

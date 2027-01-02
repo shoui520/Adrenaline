@@ -62,14 +62,14 @@ static int fold_uv_matrix(const float m12[12], float so[4])
     if (m12[1] != 0.0f || m12[2] != 0.0f || m12[3] != 0.0f || m12[5] != 0.0f)
         return 0;
 
-    /* Source vector is (u, v, 1, 1), q = 0 reads as 1: same rules as ge_v_3d_lit.cg */
-    float q   = m12[8] + m12[11];
+    /* Source vector is (u, v, 0, 1), q = 0 reads as 1: same rules as ge_v_3d_lit.cg */
+    float q   = m12[11];
     float inv = (__builtin_fabsf(q) > 1e-5f) ? (1.0f / q) : 1.0f;
 
     so[0] = m12[0] * inv;
     so[1] = m12[4] * inv;
-    so[2] = (m12[6] + m12[9])  * inv;
-    so[3] = (m12[7] + m12[10]) * inv;
+    so[2] = m12[9]  * inv;
+    so[3] = m12[10] * inv;
     return 1;
 }
 
@@ -1441,6 +1441,12 @@ static void apply_psp_stencil_state(SceGxmContext *gxm, uint32_t psm,
 }
 
 /* Map PSP PMSK1/PMSK2 to a GXM channel mask; returns 0 when __nativecolor is needed */
+/*
+ * Invisible draws which only mark pixels in the stencil, often with the alpha test cutting out a
+ * shape. Blending has nothing to do there, but would keep them from discarding pixels.
+ */
+#define GE_ABE_MOOT     2U
+
 static int build_color_mask(const GeState *ge, uint8_t *cmask_out)
 {
     /*
@@ -1457,6 +1463,10 @@ static int build_color_mask(const GeState *ge, uint8_t *cmask_out)
     uint32_t m_b    = (ge->regs[GE_CMD_PMSK1] >> 16) & 0xFFU;
     uint32_t m_a    = (ge->regs[GE_CMD_PMSK2] >>  0) & 0xFFU;
 
+    if (ge->regs[GE_CMD_ABE] == GE_ABE_MOOT) {
+        *cmask_out = SCE_GXM_COLOR_MASK_NONE;
+        return 1;
+    }
     if (ge_alpha_as_blue(ge) != 0U) {
         *cmask_out = SCE_GXM_COLOR_MASK_B;
         return 1;
@@ -1676,6 +1686,27 @@ static int try_build_hw_blend(const GeState *ge, int allow_const_alpha,
 }
 
 /*
+ * The colour that leaves the picture as it is with this blend, for pixels which fail the alpha
+ * test: 0 = black without alpha, 1 = white, -1 = there is none.
+ */
+static int ge_fail_colour(const SceGxmBlendInfo *bi)
+{
+    if (bi->colorFunc == SCE_GXM_BLEND_FUNC_MAX)
+        return 0;
+    if (bi->colorFunc == SCE_GXM_BLEND_FUNC_MIN)
+        return 1;
+    if (bi->colorFunc == SCE_GXM_BLEND_FUNC_ADD &&
+        ((bi->colorSrc == SCE_GXM_BLEND_FACTOR_DST_COLOR && bi->colorDst == SCE_GXM_BLEND_FACTOR_ZERO) ||
+         (bi->colorSrc == SCE_GXM_BLEND_FACTOR_ZERO && bi->colorDst == SCE_GXM_BLEND_FACTOR_SRC_COLOR)))
+        return 1;
+    if ((bi->colorFunc == SCE_GXM_BLEND_FUNC_ADD || bi->colorFunc == SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT) &&
+        (bi->colorDst == SCE_GXM_BLEND_FACTOR_ONE || bi->colorDst == SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ||
+         bi->colorDst == SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR))
+        return 0;
+    return -1;
+}
+
+/*
  * Map FIXA / FIXB blends that try_build_hw_blend() rejects (RGB tints, unrelated gray
  * factors, or any of them under ATEST) to exact HW blending: the fragment variant
  * outputs src * FIXA, so the source factor becomes ONE and output alpha is free to carry
@@ -1764,12 +1795,40 @@ static int try_build_premul_blend(const GeState *ge, int ate_active, uint32_t at
 }
 
 /*
+ * Alpha tests that only ask for a lowest or a highest alpha: alpha * limit[1] has to reach
+ * limit[0]. Returns 0 for all others.
+ */
+static int ge_alpha_limit(uint32_t at_func, uint32_t at_ref, uint32_t at_msk, float limit[4])
+{
+    limit[1] = 1.0f;
+    limit[2] = limit[3] = 0.0f;
+    if (at_msk != 0xFFU)
+        return 0;
+
+    /* (Not) equal to the very first or last value */
+    if (at_ref == 0U || at_ref == 0xFFU) {
+        if (at_func == 2U) at_func = (at_ref == 0U) ? 5U : 7U;
+        if (at_func == 3U) at_func = (at_ref == 0U) ? 6U : 4U;
+    }
+
+    switch (at_func) {
+        case 4U: limit[0] = 0.5f - (float)at_ref;  limit[1] = -1.0f; break;
+        case 5U: limit[0] = -0.5f - (float)at_ref; limit[1] = -1.0f; break;
+        case 6U: limit[0] = (float)at_ref + 0.5f;                    break;
+        case 7U: limit[0] = (float)at_ref - 0.5f;                    break;
+        default: return 0;
+    }
+    limit[0] *= 1.0f / 255.0f;
+    return 1;
+}
+
+/*
  * Pick the branch-free ge_f_var program equivalent to a generic fragment program, or
  * GE_FVAR_NONE when only the generic one covers this state.
  */
 static uint32_t select_frag_variant(enum GeFragProg fp_kind, int tex_en, uint32_t tfunc,
                                     int fge, int sep_spec, int cte_active,
-                                    uint32_t at_func, uint32_t at_msk, float alpha_scale)
+                                    uint32_t at_func, uint32_t at_ref, uint32_t at_msk, float alpha_scale, int proj)
 {
     /* Untextured cutouts sample the white dummy texture: MODULATE with TCC is an identity */
     uint32_t tf_mode = tfunc & 7U;
@@ -1778,21 +1837,28 @@ static uint32_t select_frag_variant(enum GeFragProg fp_kind, int tex_en, uint32_
     uint32_t cd2     = tex_en ? ((tfunc >> 16) & 1U) : 0U;
     uint32_t lvl     = sep_spec ? 2U : (fge ? 1U : 0U);
     uint32_t asc     = (alpha_scale != 1.0f) ? 1U : 0U;
-    int      at_low  = (at_msk == 0xFFU && (at_func == 6U || at_func == 7U));
-    int      tf_ok   = (!tex_en || tf_mode == 0U || tf_mode == 3U);
+    float    limit[4];
+    int      one_end = ge_alpha_limit(at_func, at_ref, at_msk, limit);
+    int      add     = (tex_en && tf_mode == 4U && !proj);
+    uint32_t extra   = (proj ? GE_FVAR_PROJ : 0U) | (add ? GE_FVAR_ADD : 0U);
+    int      tf_ok   = (!tex_en || tf_mode == 0U || tf_mode == 3U || add);
 
     switch (fp_kind) {
     case GE_FP_UNTEX:
         return GE_FVAR_KEY(GE_FVK_PLAIN, 0, 0, 0, 0, lvl, asc, 0);
     case GE_FP_TEX_FAST:
-        return GE_FVAR_KEY(GE_FVK_PLAIN, 1, repl, tcc, cd2, lvl, asc, 0);
+        return GE_FVAR_KEY(GE_FVK_PLAIN, 1, repl, tcc, cd2, lvl, asc, 0) | extra;
+    case GE_FP_TEX_GEN:
+        if (add)
+            return GE_FVAR_KEY(GE_FVK_PLAIN, 1, 0, tcc, cd2, lvl, asc, 0) | extra;
+        break;
     case GE_FP_DISCARD_FAST:
-        if (at_low && tf_ok && !asc)
-            return GE_FVAR_KEY(GE_FVK_DISCARD, 1, repl, tcc, cd2, lvl, 0, 0);
+        if (one_end && tf_ok && !asc)
+            return GE_FVAR_KEY(GE_FVK_DISCARD, 1, repl, tcc, cd2, lvl, 0, 0) | extra;
         break;
     case GE_FP_BLEND_AT:
-        if (at_low && tf_ok && !cte_active && alpha_scale > 0.0f)
-            return GE_FVAR_KEY(GE_FVK_CUTOUT, 1, repl, tcc, cd2, lvl, 0, 0);
+        if (one_end && tf_ok && !cte_active && alpha_scale > 0.0f)
+            return GE_FVAR_KEY(GE_FVK_CUTOUT, 1, repl, tcc, cd2, lvl, 0, 0) | extra;
         break;
     default:
         break;
@@ -1841,18 +1907,22 @@ static SceGxmFragmentProgram *select_alpha_program(GxmGeCtx *c, const GeState *g
  * pixel. The Simpsons Game finds and draws its outlines with them over the whole screen.
  */
 static uint32_t select_outline_variant(const GeState *ge, enum GeFragProg fp_kind, int tex_en,
-                                       int ate_active, int cte_active, int plain)
+                                       int ate_active, int cte_active, int plain,
+                                       uint32_t at_func, uint32_t at_ref, uint32_t at_msk)
 {
     uint32_t tfunc = ge->regs[GE_CMD_TFUNC];
     uint32_t mode  = tfunc & 7U;
     uint32_t repl  = (mode == 3U) ? 1U : 0U;
     uint32_t tcc   = (tfunc >> 8) & 1U;
+    uint32_t cd2   = (tfunc >> 16) & 1U;
+    float    limit[4];
 
     /* plain: no fog, specular colour or texture matrix */
-    if (!tex_en || !plain || ate_active || (mode != 0U && mode != 3U) || (tfunc & 0x10000U) != 0U)
+    if (!tex_en || !plain || (mode != 0U && mode != 3U) ||
+        (ate_active && !ge_alpha_limit(at_func, at_ref, at_msk, limit)))
         return GE_FVAR_NONE;
 
-    if (fp_kind == GE_FP_NATIVE && !cte_active) {
+    if (fp_kind == GE_FP_NATIVE && !cte_active && !ate_active && cd2 == 0U) {
         uint32_t pm    = ge->regs[GE_CMD_PMSK1] & 0x00FFFFFFU;
         uint32_t whole = 1U;
         for (uint32_t i = 0; i < 24U; i += 8U)
@@ -1864,7 +1934,7 @@ static uint32_t select_outline_variant(const GeState *ge, enum GeFragProg fp_kin
     if (fp_kind == GE_FP_DISCARD && cte_active && (ge->regs[GE_CMD_CMSK] & 0x00FFFFFFU) == 0x00FFFFFFU) {
         uint32_t func = ge->regs[GE_CMD_CTEST] & 3U;
         if (func >= 2U)
-            return GE_FVAR_KEY(GE_FVK_CTEST, 1, repl, tcc, 0, 0, func - 2U, 0);
+            return GE_FVAR_KEY(GE_FVK_CTEST, 1, repl, tcc, cd2, 0, func - 2U, ate_active ? 1U : 0U);
     }
     return GE_FVAR_NONE;
 }
@@ -2127,7 +2197,12 @@ static void submit_cmode_clear_gpu(GxmGeCtx *c, const GeState *ge,
         c->skip_depth_load  = 1;
     }
 
+    if (clr_stencil)
+        geVfbKeepAlpha(c, fbp, zbp);
+
     c->self.active = 0;
+    c->self.apart  = 0;
+    c->bind_win[2] = 0U;
     GeVfb *vfb = geVfbBindForDraw(c, fbp, fbw, psm, zbp, zbw, reg_w, reg_h, need_depth);
     c->skip_depth_load = 0;
     if (!vfb)
@@ -2417,6 +2492,60 @@ static void ge_pack_atest(uint32_t at_func, uint32_t at_ref, uint32_t at_msk,
 }
 
 /* Upload the (at most four) uniforms a ge_f_var program declares; many declare none */
+/* Colour steps of a target: how many per unit of 0..255, and how far apart they are shown */
+static void ge_color_steps(uint32_t fmt, float step[4], float top[4])
+{
+    static const float bits[4][3] = { { 5, 6, 5 }, { 5, 5, 5 }, { 4, 4, 4 }, { 8, 8, 8 } };
+
+    for (int i = 0; i < 3; ++i) {
+        float n = (float)(1 << (int)bits[fmt & 3U][i]);
+        step[i] = n / 256.0f;
+        top[i]  = 255.0f / (n - 1.0f);
+    }
+    step[3] = 0.0f;
+    top[3]  = 0.0f;
+}
+
+/*
+ * A blend factor as constant + min(alpha * scale, 1) * slope. Returns 0 for those that need
+ * another colour.
+ */
+static int ge_linear_factor(uint32_t factor, uint32_t fix, float out[4], float *scale)
+{
+    out[0] = out[1] = out[2] = 0.0f;
+    *scale = 1.0f;
+    switch (factor) {
+        case 6U:  *scale = 2.0f;    /* fall through */
+        case 2U:  out[3] = 1.0f;  break;
+        case 7U:  *scale = 2.0f;    /* fall through */
+        case 3U:  out[3] = -1.0f; out[0] = out[1] = out[2] = 1.0f; break;
+        case 10U: ge_rgb24_to_f3(fix, out); out[3] = 0.0f; break;
+        default:  return 0;
+    }
+    return 1;
+}
+
+/*
+ * Is this blend one for GE_FVK_STEPS? That takes about ten times as long as a plain one. Without
+ * dithering every layer loses up to a whole colour step: smoke made of a hundred faint ones gets
+ * visibly darker. Dithered layers, most of what games draw, come out 1 % brighter without it.
+ */
+static int ge_blend_in_steps(const GeState *ge, int ate_active, uint32_t at_func, uint32_t at_ref, uint32_t at_msk)
+{
+    static const uint32_t used_bits[3] = { 0xF8FCF8U, 0xF8F8F8U, 0xF0F0F0U };
+
+    uint32_t fmt   = ge->regs[GE_CMD_FPF] & 3U;
+    uint32_t alpha = ge->regs[GE_CMD_ALPHA];
+    float    f[4], scale;
+
+    if (ate_active && !ge_alpha_limit(at_func, at_ref, at_msk, f))
+        return 0;
+
+    return (ge->regs[GE_CMD_ABE] & 1U) != 0U && (ge->regs[GE_CMD_DTE] & 1U) == 0U && fmt != GE_PSM_8888 && ((alpha >> 8) & 7U) <= 2U &&
+           (ge->regs[GE_CMD_PMSK1] & used_bits[fmt]) == 0U &&
+           ge_linear_factor(alpha & 0xFU, 0U, f, &scale) && ge_linear_factor((alpha >> 4) & 0xFU, 0U, f, &scale);
+}
+
 static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var_key,
                                     uint32_t at_func, uint32_t at_ref, uint32_t at_msk,
                                     float alpha_scale)
@@ -2431,6 +2560,8 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
     sceClibMemset(&fkey, 0, sizeof(fkey));
     fkey.fp_kind = 0x100U;
     fkey.flags_a = var_key;
+    if (kind == GE_FVK_CUTOUT)
+        fkey.ct_func = (uint32_t)c->fail_white;
     if (kind != GE_FVK_PLAIN)
         fkey.at_packed = (at_func & 7U) | ((at_ref & 0xFFU) << 8) | ((at_msk & 0xFFU) << 16);
     if (((var_key >> 7) & 3U) != 0U)
@@ -2438,6 +2569,7 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
     if (look)
         fkey.tec_reg = ge->regs[GE_CMD_CLUT];
     if (kind == GE_FVK_INDEX16) {
+        fkey.tec_reg = c->bound_tex_clut;
         const uint32_t *area = c->bound_tex_area;
         fkey.tec_reg |= c->bound_tex_fmt << 28;
         fkey.cref_reg = area[0] | (area[1] << 11) | ((area[2] >> 5) << 22) | ((area[3] >> 5) << 27);
@@ -2448,6 +2580,13 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
     }
     if (kind == GE_FVK_ABSDIFF)
         fkey.cref_reg = ge->regs[GE_CMD_PMSK1];
+    if (kind == GE_FVK_STEPS) {
+        fkey.tec_reg  = ge->regs[GE_CMD_SFIX];
+        fkey.cref_reg = ge->regs[GE_CMD_DFIX];
+        fkey.fp_kind |= (ge->regs[GE_CMD_ALPHA] & 0xFFFU) << 12;
+    }
+    if (kind == GE_FVK_STEPS || kind == GE_FVK_EXACT)
+        fkey.fp_kind |= (ge->regs[GE_CMD_FPF] & 3U) << 24;
     if (kind == GE_FVK_CTEST)
         fkey.cref_reg = ge->regs[GE_CMD_CREF];
     __builtin_memcpy(&fkey.alpha_scale, &alpha_scale, 4U);
@@ -2478,9 +2617,39 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
         asc[0] = 0.0f;
         asc[1] = -alpha_scale;
     }
+    if (kind == GE_FVK_CUTOUT && c->fail_white)
+        asc[1] = 1.0f;
     ge_uni_f4(fbuf, &v->alpha_scale, asc);
 
-    if (fix) {
+    if (kind == GE_FVK_EXACT) {
+        float step[4], top[4];
+        ge_color_steps(ge->regs[GE_CMD_FPF], step, top);
+        ge_uni_f4(fbuf, &v->step, step);
+        ge_uni_f4(fbuf, &v->top, top);
+    }
+    if (kind == GE_FVK_STEPS) {
+        uint32_t blend    = ge->regs[GE_CMD_ALPHA];
+        uint32_t op       = (blend >> 8) & 7U;
+        float    scale[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+        float    step[4], top[4], at[4] = { 0.0f };
+        (void)ge_linear_factor(blend & 0xFU, ge->regs[GE_CMD_SFIX], fa, &scale[0]);
+        (void)ge_linear_factor((blend >> 4) & 0xFU, ge->regs[GE_CMD_DFIX], fb, &scale[1]);
+        for (int i = 0; i < 4; ++i) {
+            if (op == 2U) fa[i] = -fa[i];
+            if (op == 1U) fb[i] = -fb[i];
+        }
+        ge_color_steps(ge->regs[GE_CMD_FPF], step, top);
+        for (int i = 0; i < 3; ++i)
+            step[i] *= 255.0f;
+        step[3] = GE_STEP_GUARD;
+        (void)ge_alpha_limit(at_func, at_ref, at_msk, at);
+        ge_uni_f4(fbuf, &v->step, step);
+        ge_uni_f4(fbuf, &v->top, top);
+        ge_uni_f4(fbuf, &v->fix_a, fa);
+        ge_uni_f4(fbuf, &v->fix_b, fb);
+        ge_uni_f4(fbuf, &v->alpha_scale, scale);
+        ge_uni_f4(fbuf, &v->alpha_test, at);
+    } else if (fix) {
         ge_rgb24_to_f3(ge->regs[GE_CMD_SFIX], fa);
         ge_rgb24_to_f3(ge->regs[GE_CMD_DFIX], fb);
         fa[3] = 1.0f;
@@ -2495,7 +2664,7 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
         ge_uni_f4(fbuf, &v->alpha_mask, am);
     } else if (look) {
         /* See ge_lookup16_uniforms() */
-        uint32_t clut  = ge->regs[GE_CMD_CLUT];
+        uint32_t clut  = (kind == GE_FVK_INDEX16) ? c->bound_tex_clut : ge->regs[GE_CMD_CLUT];
         float    bit   = 1.0f / (256.0f * (float)(1U << ((clut >> 2) & 0x1FU)));
         float    lk[4] = { 0.0f, 0.0f, 0.0f, 0.5f * bit };
 
@@ -2527,10 +2696,14 @@ static void upload_variant_uniforms(GxmGeCtx *c, const GeState *ge, uint32_t var
         ge_rgb24_to_f3(ge->regs[(kind == GE_FVK_CTEST) ? GE_CMD_CREF : GE_CMD_PMSK1], fa);
         fa[3] = 0.0f;
         ge_uni_f4(fbuf, &v->fix_a, fa);
-    } else if (kind != GE_FVK_PLAIN && kind != GE_FVK_ALPHA) {
-        float lo, hi, inv;
-        compute_discard_fast_range(at_func, at_ref, &lo, &hi, &inv);
-        float at[4] = { lo, 0.0f, 0.0f, 0.0f };
+        if (kind == GE_FVK_CTEST) {
+            float at[4] = { 0.0f };
+            (void)ge_alpha_limit(at_func, at_ref, at_msk, at);
+            ge_uni_f4(fbuf, &v->alpha_test, at);
+        }
+    } else if (kind != GE_FVK_PLAIN && kind != GE_FVK_ALPHA && kind != GE_FVK_EXACT) {
+        float at[4] = { 0.0f };
+        (void)ge_alpha_limit(at_func, at_ref, at_msk, at);
         ge_uni_f4(fbuf, &v->alpha_test, at);
     }
 }
@@ -2969,23 +3142,38 @@ static void compute_through_extent(GxmGeCtx *c, const GeState *ge, const GeVerte
     c->bind_ext_y = (uint32_t)max_y + 1U;
 }
 
-/* Keep track of where the newest alpha of a target is, see GE_ALPHA_SAME */
+/*
+ * Keep track of where the newest alpha of a target is, see GE_ALPHA_SAME.
+ *
+ * On the PSP, only clears and the stencil test ever change it. Solid draws do overwrite it here:
+ * leaving out one channel would cost them early depth tests. The stencil still has the right one.
+ */
 static void note_alpha_write(GxmGeCtx *c, GeVfb *v, const GeState *ge, int ste, int abe_en, uint32_t psm)
 {
-    if (psm == GE_PSM_5650 || (ge->regs[GE_CMD_PMSK2] & 0xFFU) == 0xFFU)
+    GeDepthBuf *d     = c->cur_depth;
+    int         known = (v->alpha_state == GE_ALPHA_SAME || v->alpha_state == GE_ALPHA_STENCIL);
+
+    if (psm == GE_PSM_5650 || (ge->regs[GE_CMD_PMSK2] & 0xFFU) == 0xFFU || d == NULL)
         return;
 
     if (ste) {
-        if ((ge->regs[GE_CMD_SOP] & 0x00070707U) == 0U || c->cur_depth == NULL)
+        if ((ge->regs[GE_CMD_SOP] & 0x00070707U) == 0U && abe_en)
             return;
-        v->alpha_state = (v->alpha_state == GE_ALPHA_SAME || v->alpha_state == GE_ALPHA_STENCIL)
-                       ? GE_ALPHA_STENCIL : GE_ALPHA_MIXED;
-        v->alpha_zbp   = c->cur_depth->zbp_off;
-        c->cur_depth->stencil_fb = v->vram_off;
-    } else if (!abe_en) {
-        v->alpha_state = (v->alpha_state == GE_ALPHA_SAME || v->alpha_state == GE_ALPHA_COLOUR)
-                       ? GE_ALPHA_COLOUR : GE_ALPHA_MIXED;
+        if (d->stencil_fb != v->vram_off)
+            known = 0;
+        d->stencil_fb = v->vram_off;
+    } else if (abe_en || d->stencil_fb != v->vram_off) {
+        return;
     }
+    v->alpha_state = known ? GE_ALPHA_STENCIL : GE_ALPHA_MIXED;
+    v->alpha_zbp   = d->zbp_off;
+}
+
+/* A draw that puts alpha into the colour on purpose, see ge_alpha_as_blue() */
+static void note_alpha_as_blue(GeVfb *v)
+{
+    v->alpha_state = (v->alpha_state == GE_ALPHA_SAME || v->alpha_state == GE_ALPHA_COLOUR)
+                   ? GE_ALPHA_COLOUR : GE_ALPHA_MIXED;
 }
 
 /*
@@ -3099,6 +3287,30 @@ static int stencil_is_neutral(const GeState *ge, int zte)
 }
 
 /* One axis of the scissor for ge_clip.cgh: { s, s * low, s * high } in device coordinates */
+/*
+ * The PSP cuts pictures off at the scissor only, GXM at the viewport as well. If that is smaller
+ * than lo to hi, make it just as large. Clip coordinates c have to become c * adj[0] + w * adj[1]
+ * then. Some games fill a picture in with a viewport for its upper half.
+ */
+static int widen_viewport(float lo, float hi, float *vp_off, float *vp_scale, float adj[2])
+{
+    float half = __builtin_fabsf(*vp_scale);
+
+    adj[0] = 1.0f;
+    adj[1] = 0.0f;
+    if (half == 0.0f || (*vp_off - half <= lo + 1.0f && *vp_off + half >= hi - 1.0f))
+        return 0;
+
+    float off   = (lo + hi) * 0.5f;
+    float scale = (*vp_scale < 0.0f) ? (lo - hi) * 0.5f : (hi - lo) * 0.5f;
+
+    adj[0]    = *vp_scale / scale;
+    adj[1]    = (*vp_off - off) / scale;
+    *vp_off   = off;
+    *vp_scale = scale;
+    return 1;
+}
+
 static void pack_clip_planes(float lo, float hi, float vp_off, float vp_scale, float out[4])
 {
     float inv = (vp_scale != 0.0f) ? 1.0f / vp_scale : 0.0f;
@@ -3112,10 +3324,69 @@ static void pack_clip_planes(float lo, float hi, float vp_off, float vp_scale, f
 
 /* ---- GPU Draw Submission (called on batch flush or oversized single draw) ---- */
 
-static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_prim, int is_rects,
+/*
+ * Does a 2D draw step over every other byte of an 8-bit texture? That is how games look up just
+ * the upper or the lower half of 16-bit pixels in a palette. Returns 2, 1 or 0 = no.
+ */
+static uint32_t tex_byte_of_pixels(GxmGeCtx *c, const GeState *ge, const GeVertex *v, const uint16_t *idx, uint32_t count)
+{
+    uint32_t tbp = (ge->regs[GE_CMD_TBP0] & 0x00FFFFF0U) | ((ge->regs[GE_CMD_TBW0] & 0x00FF0000U) << 8);
+
+    if ((ge->regs[GE_CMD_TPSM] & 0xFU) != GE_PSM_T8 || (ge->regs[GE_CMD_TMODE] & 1U) != 0U ||
+        !ge_is_psp_vram(tbp) || (ge->regs[GE_CMD_CLUT] & 0x7CU) != 0U || count < 3U)
+        return 0U;
+
+    if (c->sub_exec_targets != NULL)
+        geVjobDrainTarget(c, c->sub_exec_targets);
+    else
+        geVjobDrain(c);
+
+    /* Any two vertices that differ in x tell how the texture is scaled */
+    const GeVertex *a = &v[idx[0]];
+    for (uint32_t i = 1U; i < 3U; ++i) {
+        const GeVertex *b  = &v[idx[i]];
+        float           dx = b->pos[0] - a->pos[0];
+        float           du = b->uv[0] - a->uv[0];
+        if (__builtin_fabsf(dx) < 1.0f)
+            continue;
+        if (__builtin_fabsf(du - 2.0f * dx) > 0.01f * __builtin_fabsf(dx))
+            return 0U;
+        /* The middle of a pixel is one byte further than its left edge */
+        int32_t middle = (int32_t)__builtin_floorf(a->uv[0] - 2.0f * a->pos[0] + 1.25f);
+        return (middle & 1) ? 2U : 1U;
+    }
+    return 0U;
+}
+
+/*
+ * A solid draw comes after something that has to stay in order, e.g. a see-through layer that
+ * writes its depth. It can follow in the see-through list, but there the GPU shades even what
+ * ends up hidden. With a lot of solid geometry until the next such thing, a scene of its own is
+ * cheaper: whole characters and stages are drawn that way.
+ *
+ * What is to come is what came at this point of the last frame. Returns 1 to start a new scene.
+ */
+static int solid_wants_scene(GxmGeCtx *c)
+{
+    if (c->late_open && c->late_scene == c->frame_scenes)
+        return 0;
+
+    uint32_t run = c->late_runs++;
+    c->late_open  = 1;
+    c->late_scene = c->frame_scenes;
+    if (run >= GE_LATE_RUNS || c->late_solid_last[run] < GE_LATE_MIN_IDXS || c->scene_splits >= 32U)
+        return 0;
+
+    geVfbEndSceneSubmit(c);
+    c->scene_splits++;
+    c->late_scene = c->frame_scenes;
+    return 1;
+}
+
+static void submit_gpu_draw_as_is(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_prim, int is_rects,
                             const GeVertex *gpu_v, const uint16_t *draw_i,
                             uint32_t i_count, int through, int has_vcol, int has_valpha,
-                            uint32_t raw, const float *raw_uv)
+                            const GeRawDraw *raw)
 {
     if (!gpu_v || !draw_i || i_count == 0)
         return;
@@ -3130,6 +3401,33 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
                  | ((ge->regs[GE_CMD_ZBW] & 0x00FF0000U) << 8);
     uint32_t zbw = ge->regs[GE_CMD_ZBW] & 0xFFFFU;
     uint32_t psm = ge->regs[GE_CMD_FPF] & 0x3U;
+
+    uint32_t beside = 0U;
+    if (__builtin_expect(through && (fbw & 0x7FFU) > 512U && i_count <= GE_BATCH_MAX_IDXS, 0)) {
+        if (c->sub_exec_targets != NULL)
+            geVjobDrainTarget(c, c->sub_exec_targets);
+        else
+            geVjobDrain(c);
+        float min_x = gpu_v[draw_i[0]].pos[0];
+        for (uint32_t i = 1U; i < i_count; ++i)
+            min_x = __builtin_fminf(min_x, gpu_v[draw_i[i]].pos[0]);
+        beside = geVfbBesideShown(c, fbp, fbw & 0x7FFU, psm, min_x);
+        fbp   += beside * ((psm == GE_PSM_8888) ? 4U : 2U);
+
+        /* Not with the viewport: that far off, the GPU would clip it */
+        if (beside != 0U) {
+            uint32_t first = draw_i[0];
+            uint32_t last  = draw_i[0];
+            for (uint32_t i = 1U; i < i_count; ++i) {
+                if (draw_i[i] < first) first = draw_i[i];
+                if (draw_i[i] > last)  last  = draw_i[i];
+            }
+            GeVertex *moved = (GeVertex *)(uintptr_t)gpu_v;
+            for (uint32_t i = first; i <= last; ++i)
+                moved[i].pos[0] -= (float)beside;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+    }
 
     uint32_t reg_w = (ge->regs[GE_CMD_REGION2] & 0x3FFU) + 1U;
     uint32_t reg_h = ((ge->regs[GE_CMD_REGION2] >> 10) & 0x3FFU) + 1U;
@@ -3151,7 +3449,15 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     uint32_t      tex_w = 1U, tex_h = 1U;
     SceGxmTexture bound_tex       = c->dummy_tex;
 
-    c->self.active = 0;
+    if (is_rects && through && (fbw & 0x7FFU) == 512U && (ge->regs[GE_CMD_SCISSOR2] & 0x3FFU) >= 480U &&
+        gpu_v[0].pos[0] >= 480.0f && gpu_v[3].pos[0] >= 480.0f)
+        geVfbNoteHidden(c, fbp);
+
+    c->self.active    = 0;
+    c->self.apart     = 0;
+    c->piece.active   = 0;
+    c->bind_win[2]    = 0U;
+    c->bound_tex_byte = (tex_en && through) ? tex_byte_of_pixels(c, ge, gpu_v, draw_i, i_count) : 0U;
     if (tex_en && through && gxm_prim == SCE_GXM_PRIMITIVE_TRIANGLES)
         geVfbPrepareSelfRead(c, ge, gpu_v, draw_i, i_count);
 
@@ -3376,10 +3682,18 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     SceGxmDepthFunc zfunc = zte ? psp_to_gxm_depth_func(ge->regs[GE_CMD_ZTEST]) : SCE_GXM_DEPTH_FUNC_ALWAYS;
 
     int use_blend_at     = 0;
+    int fail_colour      = 0;
     int split_2pass      = 0;
-    int can_discard_fast = (!cte_active && ate_active && at_msk == 0xFFU &&
-                            tmap != 1U && (!tex_en || tf_mode == 0U || tf_mode == 3U) &&
-                            at_func != 0U);
+    float limit[4];
+
+    /* Texture coordinates from a matrix need a program that divides by the third one */
+    int proj = (tmap == 1U && tex_en && (tf_mode == 0U || tf_mode == 3U) && !sep_spec && !cte_active &&
+                c->bound_tex_lookup == 0U && alpha_scale == 1.0f &&
+                (!ate_active || ge_alpha_limit(at_func, at_ref, at_msk, limit)));
+    int flat_uv = (tmap != 1U || proj);
+
+    int can_discard_fast = (!cte_active && ate_active && at_msk == 0xFFU && at_func != 0U && flat_uv &&
+                            (!tex_en || tf_mode == 0U || tf_mode == 3U));
 
     /*
      * A program with discard always runs in the discard pass, even with blending attached,
@@ -3420,9 +3734,13 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
 
         if (noop_zero_alpha) {
             test_active = 0;
-        } else if (src_alpha_blend && tmap != 1U) {
+        } else if (src_alpha_blend && flat_uv) {
             /* Fast zero-discard parallel shader (fixes Nanoha & Queen's Blade at full speed!) */
             use_blend_at = 1;
+        } else if (use_hw && alpha_scale > 0.0f && can_discard_fast && ge_fail_colour(&bi) >= 0 &&
+                   ge_alpha_limit(at_func, at_ref, at_msk, limit)) {
+            use_blend_at = 1;
+            fail_colour  = 1;
         } else {
             /* Rare non-SRC_ALPHA blended ATEST/CTEST -> __nativecolor TRANSLUCENT */
             use_hw = 0;
@@ -3503,7 +3821,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         fp_kind = can_discard_fast ? GE_FP_DISCARD_FAST : GE_FP_DISCARD;
     } else if (!tex_en) {
         fp_kind = GE_FP_UNTEX;
-    } else if (tmap != 1U && (tf_mode == 0U || tf_mode == 3U)) {
+    } else if (flat_uv && (tf_mode == 0U || tf_mode == 3U)) {
         fp_kind = GE_FP_TEX_FAST;
     } else {
         fp_kind = GE_FP_TEX_GEN;
@@ -3511,7 +3829,8 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
 
     uint32_t pass_type = (fp_kind == GE_FP_NATIVE || (has_blend && !has_discard)) ? 2U
                        : (has_discard ? 1U : 0U);
-    uint32_t entry_pass = split_2pass ? 1U : pass_type;
+    uint32_t entry_pass   = split_2pass ? 1U : pass_type;
+    int      solid_cutout = 0;
 
     /*
      * Preserve exact PSP submission order across SGX543's 3 per-tile pass lists
@@ -3552,7 +3871,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
                                    !c->scene_has_discard &&
                                    !c->scene_zwrite_blend &&
                                    !c->scene_has_2d_overlay);
-            if (!keep_opaque_hsr) {
+            if (!keep_opaque_hsr && !(zte && zwrite && !through && solid_wants_scene(c))) {
                 bi.colorMask = SCE_GXM_COLOR_MASK_ALL;
                 bi.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
                 bi.colorSrc  = SCE_GXM_BLEND_FACTOR_ONE;
@@ -3585,13 +3904,47 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
                                       zte && zwrite && solid_draw &&
                                       (!c->scene_zwrite_blend || abe_en) &&
                                       !c->scene_has_2d_overlay);
-            if (!safe_2p_chain && !safe_3d_discard) {
+            /*
+             * A cutout can be drawn in two passes just as well: its depth with the holes, then its
+             * colours as a see-through draw in which every pixel is either solid or not there.
+             * Fences and trees may come between see-through things.
+             */
+            int cutout = (entry_pass == 1U && !split_2pass && !safe_3d_discard && opaque_core && solid_draw &&
+                          has_discard && can_discard_fast && zte && zwrite &&
+                          (!has_blend || bi.colorFunc == SCE_GXM_BLEND_FUNC_NONE) &&
+                          !c->scene_has_2d_overlay);
+            if (cutout) {
+                if (!has_blend)
+                    bi.colorMask = SCE_GXM_COLOR_MASK_ALL;
+                bi.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
+                bi.colorSrc  = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+                bi.colorDst  = SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                bi.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
+                bi.alphaSrc  = SCE_GXM_BLEND_FACTOR_ZERO;
+                bi.alphaDst  = SCE_GXM_BLEND_FACTOR_ONE;
+                has_blend    = 1;
+                has_discard  = 0;
+                split_2pass  = 1;
+                solid_cutout = 1;
+                fp_kind      = GE_FP_BLEND_AT;
+                pass_type    = 2U;
+                /* Whatever passes the test becomes solid */
+                alpha_scale  = 1000.0f;
+            }
+            if (!safe_2p_chain && !safe_3d_discard && !cutout) {
                 geDebugGpuSplit(ge, entry_pass, split_2pass, c->scene_has_2d_overlay);
                 geVfbEndSceneSubmit(c);
                 c->scene_splits++;
             }
         }
     }
+
+    int late_solid = (zte && zwrite && !through && !has_discard && !split_2pass &&
+                      (pass_type == 0U || (bi.colorFunc == SCE_GXM_BLEND_FUNC_ADD &&
+                                           bi.colorSrc == SCE_GXM_BLEND_FACTOR_ONE &&
+                                           bi.colorDst == SCE_GXM_BLEND_FACTOR_ZERO)));
+    if (late_solid && c->late_open && c->late_runs <= GE_LATE_RUNS)
+        c->late_solid[c->late_runs - 1U] += i_count;
 
     /*
      * For standard SRC_ALPHA / 1-SRC_ALPHA blended cutouts with low ATEST thresholds
@@ -3601,7 +3954,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
      */
     uint32_t p1_at_func = at_func;
     uint32_t p1_at_ref  = at_ref;
-    if (std_srca_blend && !cte_active && ate_active && at_msk == 0xFFU &&
+    if (std_srca_blend && !solid_cutout && !cte_active && ate_active && at_msk == 0xFFU &&
         (at_func == 6U || at_func == 7U || at_func == 3U) && at_ref < solid_alpha) {
         p1_at_func = 7U;    /* GEQUAL */
         p1_at_ref  = solid_alpha;
@@ -3618,7 +3971,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         bi_zonly.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
         /* Colour is masked out: only the texture alpha path matters for the cutout */
         p1_var = select_frag_variant(fp1_kind, tex_en, tfunc & ~0x10000U, 0, 0, cte_active,
-                                     p1_at_func, at_msk, 1.0f);
+                                     p1_at_func, p1_at_ref, at_msk, 1.0f, proj);
         if (p1_var != GE_FVAR_NONE)
             fp1 = geShaderMgrGetFragVariant(c, p1_var, &bi_zonly);
         if (fp1 == NULL) {
@@ -3632,20 +3985,36 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     uint32_t fvar = (fix_var != GE_FVAR_NONE)
                   ? fix_var
                   : select_frag_variant(fp_kind, tex_en, tfunc, fge, sep_spec, cte_active,
-                                        at_func, at_msk, alpha_scale);
+                                        at_func, at_ref, at_msk, alpha_scale, proj);
+    c->fail_white = fail_colour && ge_fail_colour(&bi) == 1;
+    if (fail_colour)
+        fvar |= GE_FVAR_KEY(0, 0, 0, 0, 0, 0, 1, 0);
     if (fvar == GE_FVAR_NONE && !split_2pass)
         fvar = select_outline_variant(ge, fp_kind, tex_en, ate_active, cte_active,
-                                      !fge && !sep_spec && tmap != 1U);
+                                      !fge && !sep_spec && tmap != 1U, at_func, at_ref, at_msk);
     /* Effects on small off-screen pictures add up many faint copies, and every rounding counts */
-    if (through && GE_FVAR_KIND(fvar) == GE_FVK_PLAIN && fvar == (fvar & GE_FVAR_KEY(0, 1, 0, 1, 0, 0, 0, 0)) &&
+    uint32_t tex_at = (ge->regs[GE_CMD_TBP0] & 0x00FFFFF0U) | ((ge->regs[GE_CMD_TBW0] & 0x00FF0000U) << 8);
+    int      flat   = through || (!zte && !zwrite && tmap != 1U && ge_is_psp_vram(tex_at));
+    if (flat && GE_FVAR_KIND(fvar) == GE_FVK_PLAIN && fvar == (fvar & GE_FVAR_KEY(0, 1, 1, 1, 1, 0, 0, 0)) &&
         tex_en && !geVfbIsMainOff(c, ge->regs[GE_CMD_FBP] & PSP_VRAM_MASK))
-        fvar = GE_FVAR_KEY(GE_FVK_EXACT, 1, 0, (tfunc >> 8) & 1U, 0, 0, 0, 0);
+        fvar |= GE_FVAR_KEY(GE_FVK_EXACT, 0, 0, 0, 0, 0, 0, 0);
+
+    /* Everything see-through in a 16-bit picture */
+    int in_steps = (pass_type == 2U && !solid_cutout && use_hw && has_blend && !cte_active && tmap != 1U &&
+                    (!tex_en || ((tf_mode == 0U || tf_mode == 3U) && c->bound_tex_lookup == 0U)) &&
+                    ge_blend_in_steps(ge, ate_active, at_func, at_ref, at_msk));
+    if (in_steps)
+        fvar = GE_FVAR_KEY(GE_FVK_STEPS, tex_en, tex_en && tf_mode == 3U, tex_en && ((tfunc >> 8) & 1U) != 0U,
+                           tex_en && ((tfunc >> 16) & 1U) != 0U, sep_spec ? 2U : fge ? 1U : 0U,
+                           0, ate_active) |
+               (((ge->regs[GE_CMD_ALPHA] & 0x7FFU) == 0x032U) ? GE_FVAR_MIX : 0U);
 
     uint32_t lookup = tex_en ? c->bound_tex_lookup : 0U;
     if (lookup != 0U) {
         uint32_t repl = (tf_mode == 3U) ? 1U : 0U;
         if (use_hw) {
-            fvar = GE_FVAR_KEY(lookup, 1, repl, (tfunc >> 8) & 1U, 0, 0, 0, 0);
+            fvar = GE_FVAR_KEY(lookup, 1, repl, (tfunc >> 8) & 1U, 0, 0, 0, 0) |
+                   ((tf_mode == 4U && lookup != GE_FVK_DEPTH) ? GE_FVAR_ADD : 0U);
         } else if (lookup == GE_FVK_INDEX && fvar != GE_FVAR_NONE && GE_FVAR_KIND(fvar) == GE_FVK_ABSDIFF &&
                    (ge->regs[GE_CMD_PMSK1] & 0x00FFFFFFU) == 0U) {
             fvar = GE_FVAR_KEY(GE_FVK_EDGES, 1, repl, 0, 0, 0, 0, 0);
@@ -3662,7 +4031,9 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     c->bind_alpha_view = (alpha_fmt != 0U && fp == NULL);
 
     if (fp == NULL && fvar != GE_FVAR_NONE)
-        fp = geShaderMgrGetFragVariant(c, fvar, (has_blend && use_hw) ? &bi : NULL);
+        fp = geShaderMgrGetFragVariant(c, fvar, (has_blend && use_hw && !in_steps) ? &bi : NULL);
+    if (in_steps && fp != NULL)
+        tint_fp = NULL;
     if (fp == NULL) {
         fvar = GE_FVAR_NONE;
         fp   = geShaderMgrGetFrag(c, (fix_var != GE_FVAR_NONE) ? GE_FP_NATIVE : fp_kind,
@@ -3740,19 +4111,12 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
             exact_clip = 0;
         }
     }
-    if (raw != 0U) {
-        SceGxmVertexProgram *raw_vp = NULL;
-        if (exact_clip)
-            raw_vp = geShaderMgrGetRawVert(c, raw - 1U, (int)(vp_var - 65U));
-        if (raw_vp == NULL) {
-            exact_clip = 0;
-            vp_kind    = GE_VP_3D_UNLIT;
-            vu         = &c->sh.vu[GE_VP_3D_UNLIT];
-            vp_var     = 0U;
-            raw_vp     = c->sh.raw_vp[raw - 1U];
-        }
-        vp_prog = raw_vp;
-        vp_var += 128U * raw;
+    if (raw != NULL) {
+        vp_kind = GE_VP_3D_UNLIT;
+        vp_prog = geShaderMgrGetRawVert(c, raw->format - 1U, exact_clip, &vu);
+        if (vp_prog == NULL)
+            return;
+        vp_var = 128U * raw->format + (uint32_t)exact_clip;
     }
 
     /* Small 2D passes into offscreen targets only load, shade & store the tiles they touch */
@@ -3774,11 +4138,30 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         backdrop = (zb != NULL && zb->z_clean_valid && zb->z_clean_val == 65535.0f);
     }
 
+    if (ste)
+        geVfbKeepAlpha(c, fbp, zbp);
+
     GE_DEBUG_MARK(BIND);
+    c->bind_reads = sceGxmTextureGetData(&bound_tex);
     GeVfb *vfb = geVfbBindForDraw(c, fbp, fbw, (alpha_fmt != 0U) ? alpha_fmt : psm, zbp, zbw, reg_w, reg_h,
                                   (zte || ste || backdrop) ? 1 : 0);
+    c->bind_reads = NULL;
     if (!vfb)
         return;
+
+    if (__builtin_expect(c->scene_draw_count - c->scene_kicked >= GE_KICK_DRAWS, 0)) {
+        /*
+         * GXM lets the GPU begin early as soon as one of its ring buffers is half full, whether the
+         * vertices so far are all there or not. Do it before that happens, when they are.
+         */
+        if (c->sub_exec_targets != NULL)
+            geVjobDrainTarget(c, c->sub_exec_targets);
+        else
+            geVjobDrain(c);
+        sceGxmMidSceneFlush(c->gxm, SCE_GXM_MIDSCENE_PRESERVE_DEFAULT_UNIFORM_BUFFERS, NULL, NULL);
+        c->scene_kicked = c->scene_draw_count;
+    }
+
     if (backdrop)
         zfunc = SCE_GXM_DEPTH_FUNC_LESS_EQUAL;
 
@@ -3878,6 +4261,13 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     uint32_t sx1 = ge->regs[GE_CMD_SCISSOR2] & 0x3FFU;
     uint32_t sy1 = (ge->regs[GE_CMD_SCISSOR2] >> 10) & 0x3FFU;
 
+    if (beside != 0U) {
+        rx0 = (rx0 > beside) ? rx0 - beside : 0U;
+        sx0 = (sx0 > beside) ? sx0 - beside : 0U;
+        rx1 = (rx1 > beside) ? rx1 - beside : 0U;
+        sx1 = (sx1 > beside) ? sx1 - beside : 0U;
+    }
+
     uint32_t cx0 = (rx0 > sx0 ? rx0 : sx0) * vfb->scale;
     uint32_t cy0 = (ry0 > sy0 ? ry0 : sy0) * vfb->scale;
     uint32_t cx1 = ((rx1 < sx1 ? rx1 : sx1) + 1U) * vfb->scale - 1U;
@@ -3897,6 +4287,31 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
             cy1 = c->scene_ext_y * vfb->scale - 1U;
         if (cx0 > cx1 || cy0 > cy1)
             return;
+    }
+
+    /* A scene for part of the target begins at the corner of that part */
+    if (c->scene_win[2] != 0U) {
+        const uint32_t *win = c->scene_win;
+        if (cx0 < win[0]) cx0 = win[0];
+        if (cy0 < win[1]) cy0 = win[1];
+        if (cx1 >= win[2]) cx1 = win[2] - 1U;
+        if (cy1 >= win[3]) cy1 = win[3] - 1U;
+        if (cx0 > cx1 || cy0 > cy1)
+            return;
+        cx0    -= win[0];
+        cx1    -= win[0];
+        cy0    -= win[1];
+        cy1    -= win[1];
+        vp[0]  -= (float)win[0];
+        vp[2]  -= (float)win[1];
+        partial = 1;
+    }
+
+    float widen[4] = { 1.0f, 0.0f, 1.0f, 0.0f };
+    int   widened  = 0;
+    if (!through) {
+        widened  = widen_viewport((float)cx0, (float)(cx1 + 1U), &vp[0], &vp[1], &widen[0]);
+        widened |= widen_viewport((float)cy0, (float)(cy1 + 1U), &vp[2], &vp[3], &widen[2]);
     }
 
     /* Scissor edges as clip planes, relative to the viewport set up above */
@@ -3947,7 +4362,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         st_key[2] = 0U;
     }
     if (alpha_fmt != 0U)
-        note_alpha_write(c, vfb, ge, 0, 0, alpha_fmt);
+        note_alpha_as_blue(vfb);
     else
         note_alpha_write(c, vfb, ge, ste, abe_en, psm);
 
@@ -4067,12 +4482,29 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
         uv_so[2] = rtt_uv_scale[0] * mtx_uv[2];
         uv_so[3] = rtt_uv_scale[1] * mtx_uv[3];
     }
-    if (raw != 0U) {
+    if (through && fvar != GE_FVAR_NONE && GE_FVAR_KIND(fvar) == GE_FVK_EDGES) {
+        /*
+         * Outlines come from comparing a picture with itself, shifted by part of a pixel. The PSP
+         * rounds that to whole pixels: with our smaller ones, lines would only be half as thick.
+         */
+        const GeVertex *v = &gpu_v[draw_i[0]];
+        for (int i = 0; i < 2; ++i) {
+            float shift = v->uv[i] - v->pos[i];
+            if (__builtin_fabsf(shift) < 2.0f)
+                uv_so[2 + i] += (__builtin_floorf(shift + 0.5f) - shift) * uv_so[i];
+        }
+    }
+    if (c->bound_tex_x != 0U || c->bound_tex_y != 0U) {
+        /* One of several pictures in the target: rtt_uv_scale is its size / the target's */
+        uv_so[2] += (float)c->bound_tex_x * rtt_uv_scale[0] / (float)tex_w;
+        uv_so[3] += (float)c->bound_tex_y * rtt_uv_scale[1] / (float)tex_h;
+    }
+    if (raw != NULL) {
         /* Nobody applied the scale and offset of the texture coordinates yet */
-        uv_so[2] += uv_so[0] * raw_uv[2];
-        uv_so[3] += uv_so[1] * raw_uv[3];
-        uv_so[0] *= raw_uv[0];
-        uv_so[1] *= raw_uv[1];
+        uv_so[2] += uv_so[0] * raw->uv[2];
+        uv_so[3] += uv_so[1] * raw->uv[3];
+        uv_so[0] *= raw->uv[0];
+        uv_so[1] *= raw->uv[1];
     }
 
     GE_DEBUG_MARK(VUNI);
@@ -4115,6 +4547,9 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     vkey.reg_gen = uses_reg ? ge->vuni_reg_gen : 0U;
     __builtin_memcpy(&vkey.clip[0], plane_x, 12U);
     __builtin_memcpy(&vkey.clip[3], plane_y, 12U);
+    __builtin_memcpy(vkey.widen, widen, sizeof(vkey.widen));
+    vkey.colour[0] = (raw != NULL) ? raw->scale : 0U;
+    vkey.colour[1] = (raw != NULL) ? raw->bias : 0U;
 
     if (__builtin_expect(c->telem != NULL && c->telem->capturing_f2, 0))
         c->telem->f2_vuni_total++;
@@ -4129,6 +4564,17 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
     if (sceGxmReserveVertexDefaultUniformBuffer(c->gxm, &vbuf) == 0 && vbuf) {
         c->st_vuni_key   = vkey;
         c->st_vuni_valid = 1;
+
+        const float *proj = ge->proj;
+        float        wide[16];
+        if (widened) {
+            __builtin_memcpy(wide, ge->proj, sizeof(wide));
+            for (uint32_t i = 0; i < 16U; i += 4U) {
+                wide[i]      = ge->proj[i] * widen[0] + ge->proj[i + 3U] * widen[1];
+                wide[i + 1U] = ge->proj[i + 1U] * widen[2] + ge->proj[i + 3U] * widen[3];
+            }
+            proj = wide;
+        }
         ge_uni_f4(vbuf, &vu->uv_scale_off, uv_so);
         if (exact_clip) {
             ge_uni_f4(vbuf, &vu->clip_x, plane_x);
@@ -4162,7 +4608,7 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
                     ge->world_view_dirty = 0;
                 }
                 ge_uni_f16(vbuf, &vu->world_view, ge->world_view);
-                ge_uni_f16(vbuf, &vu->proj,       ge->proj);
+                ge_uni_f16(vbuf, &vu->proj,       proj);
                 if (fge) {
                     float fp4[4] = { ge_f24(ge->regs[GE_CMD_FOG1]), ge_f24(ge->regs[GE_CMD_FOG2]), 0.0f, 0.0f };
                     ge_uni_f4(vbuf, &vu->fog_params, fp4);
@@ -4181,16 +4627,27 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
                 mtx44_mul_col(ge->world_view, v44, w44);
                 ge->world_view_dirty = 0;
             }
-            if (raw != 0U && g_ge_raw_formats[raw - 1U].pos_s16) {
+            uint32_t raw_pos = (raw != NULL) ? c->raw_formats[raw->format - 1U].pos_fmt : 3U;
+            if (raw_pos != 3U) {
                 /* Positions arrive as integers */
+                float unit = (raw_pos == 1U) ? (1.0f / 128.0f) : (1.0f / 32768.0f);
                 float wv[16];
                 for (uint32_t i = 0; i < 16U; ++i)
-                    wv[i] = (i < 12U) ? (ge->world_view[i] * (1.0f / 32768.0f)) : ge->world_view[i];
+                    wv[i] = (i < 12U) ? (ge->world_view[i] * unit) : ge->world_view[i];
                 ge_uni_f16(vbuf, &vu->world_view, wv);
             } else {
                 ge_uni_f16(vbuf, &vu->world_view, ge->world_view);
             }
-            ge_uni_f16(vbuf, &vu->proj, ge->proj);
+            ge_uni_f16(vbuf, &vu->proj, proj);
+            if (raw != NULL) {
+                float scale[4], bias[4];
+                ge_rgb24_to_f3(raw->scale, scale);
+                ge_rgb24_to_f3(raw->bias, bias);
+                scale[3] = (float)(raw->scale >> 24) * (1.0f / 255.0f);
+                bias[3]  = (float)(raw->bias >> 24) * (1.0f / 255.0f);
+                ge_uni_f4(vbuf, &vu->colour_scale, scale);
+                ge_uni_f4(vbuf, &vu->colour_bias, bias);
+            }
 
             float flags[4] = {
                 (float)(ge->regs[GE_CMD_LMODE] & 1U),
@@ -4440,12 +4897,6 @@ static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_pr
 skip_vert_uniforms:
 
     /* ---- Upload Fragment Uniforms & Issue Draw (1-pass or 2-pass blended cutout) ---- */
-    if (__builtin_expect((c->scene_draw_count & 511U) == 511U, 0)) {
-        if (c->sub_exec_targets != NULL)
-            geVjobDrainTarget(c, c->sub_exec_targets);
-        else
-            geVjobDrain(c);
-    }
     GE_DEBUG_MARK(DRAW);
     sceGxmSetVertexStream(c->gxm, 0, gpu_v);
 
@@ -4503,11 +4954,13 @@ skip_vert_uniforms:
         if (2U > c->scene_max_pass)
             c->scene_max_pass = 2U;
         c->scene_has_discard = 1;
-        if (zwrite)
+        if (zwrite) {
             c->scene_zwrite_blend = 1;
+            c->late_open          = 0;
+        }
         if (!zte && !backdrop)
             c->scene_has_2d_overlay = 1;
-        c->scene_2p_active = std_srca_blend ? 1 : 0;
+        c->scene_2p_active = (std_srca_blend || solid_cutout) ? 1 : 0;
     } else {
         if (tint_fp != NULL) {
             /* RGB FIXB: dst *= FIXB first, then blend src * FIXA with factor ONE below */
@@ -4535,8 +4988,11 @@ skip_vert_uniforms:
             c->scene_has_discard = 1;
         if (pass_type == 2U) {
             c->scene_2p_active = 0;
-            if (zwrite && abe_en)
+            if (zwrite && abe_en) {
                 c->scene_zwrite_blend = 1;
+                if (!late_solid)
+                    c->late_open = 0;
+            }
         }
         if (!zte && !backdrop)
             c->scene_has_2d_overlay = 1;
@@ -4557,10 +5013,42 @@ skip_vert_uniforms:
     }
 }
 
+static void submit_gpu_draw(GxmGeCtx *c, GeState *ge, SceGxmPrimitiveType gxm_prim, int is_rects,
+                            const GeVertex *gpu_v, const uint16_t *draw_i,
+                            uint32_t i_count, int through, int has_vcol, int has_valpha,
+                            const GeRawDraw *raw)
+{
+    uint32_t abe  = ge->regs[GE_CMD_ABE];
+    uint32_t mask = ge->regs[GE_CMD_PMSK1] & 0xFFFFFFU;
+    int      moot = (abe & 1U) != 0U && mask == 0xFFFFFFU && (ge->regs[GE_CMD_STE] & 1U) != 0U;
+
+    /* Small pictures seldom have a stencil to restore their alpha from: do not touch it */
+    uint32_t pmsk2 = ge->regs[GE_CMD_PMSK2];
+    if ((abe & 1U) == 0U && (ge->regs[GE_CMD_STE] & 1U) == 0U && (ge->regs[GE_CMD_FPF] & 3U) != GE_PSM_5650 &&
+        !geVfbIsMainOff(c, ge->regs[GE_CMD_FBP]))
+        ge->regs[GE_CMD_PMSK2] = pmsk2 | 0xFFU;
+
+    if (moot)
+        ge->regs[GE_CMD_ABE] = GE_ABE_MOOT;
+    submit_gpu_draw_as_is(c, ge, gxm_prim, is_rects, gpu_v, draw_i, i_count, through, has_vcol, has_valpha,
+                          raw);
+    ge->regs[GE_CMD_PMSK2] = pmsk2;
+    if (moot)
+        ge->regs[GE_CMD_ABE] = abe;
+}
+
 /* Forward declaration for lazy dirty-register batch check */
 static __attribute__((noinline)) void ge_batch_check_dirty(GxmGeCtx *c);
 
 /* Open a new write-combining batch directly in GPU vertex/index rings (out-of-line so handle_prim stays spill-free!) */
+/* The texture starts where the target does */
+static inline int ge_reads_own_target(const uint32_t *r)
+{
+    return (r[GE_CMD_TME] & 1U) != 0U &&
+           ge_is_psp_vram((r[GE_CMD_TBP0] & 0x00FFFFFFU) | ((r[GE_CMD_TBW0] & 0x00FF0000U) << 8)) &&
+           ((r[GE_CMD_TBP0] ^ r[GE_CMD_FBP]) & (PSP_VRAM_MASK & ~0xFU)) == 0U;
+}
+
 static __attribute__((noinline)) int ge_batch_open(GxmGeCtx *c, uint32_t kind, int thr,
                                                    int has_vcol, int has_valpha)
 {
@@ -4592,13 +5080,11 @@ static __attribute__((noinline)) int ge_batch_open(GxmGeCtx *c, uint32_t kind, i
     c->prim_fast_ok     = 0U;
     c->batch_fface      = c->ge.regs[GE_CMD_FFACE];
     c->batch_flip       = 0U;
-    c->batch_raw        = 0U;
+    c->batch_raw.format = 0U;
+    c->batch_solid_cnt  = 0U;
 
     /* Prince of Persia Revelations shrinks its picture step by step inside one buffer */
-    const uint32_t *r = c->ge.regs;
-    c->batch_self_read = (r[GE_CMD_TME] & 1U) != 0U &&
-                         ge_is_psp_vram((r[GE_CMD_TBP0] & 0x00FFFFFFU) | ((r[GE_CMD_TBW0] & 0x00FF0000U) << 8)) &&
-                         ((r[GE_CMD_TBP0] ^ r[GE_CMD_FBP]) & (PSP_VRAM_MASK & ~0xFU)) == 0U;
+    c->batch_self_read = ge_reads_own_target(c->ge.regs);
     return 1;
 }
 
@@ -4631,9 +5117,10 @@ static void ge_prepare_vram_textures(GxmGeCtx *c, const GeState *ge)
     uint32_t psm = ge->regs[GE_CMD_TPSM] & 0x0FU;
 
     /* Render targets are sampled straight from their VFB and never read vram_shadow */
+    uint32_t x, y;
     int is_rtt = ge_is_psp_vram(tbp) && psm <= GE_PSM_8888 &&
                  (ge->regs[GE_CMD_TMODE] & 1U) == 0U &&
-                 geVfbFindByOff(c, tbp & PSP_VRAM_MASK) != NULL;
+                 geVfbFindAround(c, tbp, ge->regs[GE_CMD_TBW0] & 0x7FFU, psm, &x, &y) != NULL;
 
     if (__builtin_expect(ge_is_psp_vram(tbp) && !is_rtt, 0)) {
         uint32_t toff   = tbp & PSP_VRAM_MASK;
@@ -4723,7 +5210,7 @@ static void ge_submit_take_regs(GeState *sge, const GeSubPkt *pkt)
 static void ge_submit_enqueue_draw(GxmGeCtx *c, const GeState *ge,
                                    SceGxmPrimitiveType gxm_prim, int is_rects,
                                    const GeVertex *gpu_v, const uint16_t *gpu_i, uint32_t icount,
-                                   int through, int has_vcol, int has_valpha, uint32_t raw)
+                                   int through, int has_vcol, int has_valpha, const GeRawDraw *raw)
 {
     ge_prepare_vram_textures(c, ge);
 
@@ -4756,8 +5243,9 @@ static void ge_submit_enqueue_draw(GxmGeCtx *c, const GeState *ge,
     pkt->through         = through;
     pkt->has_vcol        = has_vcol;
     pkt->has_valpha      = has_valpha;
-    pkt->raw             = raw;
-    __builtin_memcpy(pkt->raw_uv, c->batch_raw_uv, sizeof(pkt->raw_uv));
+    pkt->raw.format      = 0U;
+    if (raw != NULL)
+        pkt->raw         = *raw;
     pkt->mem_epoch       = c->mem_epoch;
     pkt->vuni_mtx_gen    = ge->vuni_mtx_gen;
     pkt->vuni_reg_gen    = ge->vuni_reg_gen;
@@ -4857,13 +5345,15 @@ void geParserFlushBatch(GxmGeCtx *c)
     uint32_t  kind       = c->batch_kind;
     int       through    = c->batch_through;
     int       has_vcol   = c->batch_has_vcol;
-    int       has_valpha = c->batch_has_valpha;
+    int       has_valpha = (c->batch_solid_cnt == c->batch_vtx_count) ? 0 : c->batch_has_valpha;
     uint32_t  vcount     = c->batch_vtx_count;
     uint32_t  icount     = c->batch_idx_count;
     GeVertex *gpu_v      = c->batch_gpu_v;
     uint16_t *gpu_i      = c->batch_gpu_i;
-    uint32_t  raw        = c->batch_raw;
-    if (raw != 0U)
+    GeRawDraw raw_draw   = c->batch_raw;
+
+    const GeRawDraw *raw = (raw_draw.format != 0U) ? &raw_draw : NULL;
+    if (raw != NULL)
         gpu_v = (GeVertex *)(uintptr_t)c->batch_raw_src;
 
     /* Temporarily restore lazily dirtied registers & hide any post-batch pending CLOAD / TFLUSH */
@@ -4917,7 +5407,7 @@ void geParserFlushBatch(GxmGeCtx *c)
 
     /* Commit exact 32-byte aligned bytes in GPU rings so next batch starts on a fresh 32B WC line */
     if (vcount > 0U && icount > 0U && gpu_v != NULL && gpu_i != NULL) {
-        if (raw == 0U)
+        if (raw == NULL)
             c->vtx_head += ge_align_up(vcount * sizeof(GeVertex), 32U);
         c->idx_head += ge_align_up(icount * sizeof(uint16_t), 32U);
     }
@@ -4946,7 +5436,7 @@ void geParserFlushBatch(GxmGeCtx *c)
             }
             ge_prepare_vram_textures(c, ge);
             submit_gpu_draw(c, ge, gp, (kind == GE_BATCH_RECTS), gpu_v, gpu_i, icount,
-                            through, has_vcol, has_valpha, raw, c->batch_raw_uv);
+                            through, has_vcol, has_valpha, raw);
         }
     }
 
@@ -5029,6 +5519,116 @@ static inline void emit_nonidx_indices(uint16_t * restrict iw, uint32_t prim_typ
 }
 
 /* ---- Main Draw Entry (batches consecutive same-state PRIMs directly into GPU rings) ---- */
+
+/*
+ * A rectangle in 3D is given by two corners, and its sides are straight on the screen, no matter
+ * how the plane it lies on is tilted. All of it has the depth of the second corner. Maps made of
+ * such tiles fall apart if the other two corners are picked in the space of the model.
+ *
+ * This holds what is needed to find the other two: where the matrices take a point, and how far
+ * to go from there in the space of the model to move along the screen.
+ */
+typedef struct {
+    float view[16];     /* model to view */
+    float proj[16];
+    float right[3];     /* one unit of clip x at the same depth, in the space of the model */
+    float up[3];
+    int   flip;         /* the viewport mirrors one direction, but not both */
+} GeRectSpace;
+
+static int rect_space_init(const GeState *ge, GeRectSpace *s)
+{
+    float world[16], view[16];
+    mtx43_to_44_col(ge->world, world);
+    mtx43_to_44_col(ge->view, view);
+    mtx44_mul_col(s->view, view, world);
+    sceClibMemcpy(s->proj, ge->proj, sizeof(s->proj));
+
+    const float *m = s->view;
+    const float *p = s->proj;
+
+    /* Same view depth, same depth and w: true for everything but oblique projections */
+    if (p[2] != 0.0f || p[6] != 0.0f || p[3] != 0.0f || p[7] != 0.0f)
+        return 0;
+
+    float det2 = p[0] * p[5] - p[4] * p[1];
+    float c00  = m[5] * m[10] - m[6] * m[9];
+    float c01  = m[6] * m[8]  - m[4] * m[10];
+    float c02  = m[4] * m[9]  - m[5] * m[8];
+    float det3 = m[0] * c00 + m[1] * c01 + m[2] * c02;
+    if (det2 == 0.0f || __builtin_fabsf(det3) < 1e-20f)
+        return 0;
+
+    /* View space steps for clip x and y, then through the inverse of the model to view matrix */
+    float xu = p[5] / det2, xv = -p[1] / det2;
+    float yu = -p[4] / det2, yv = p[0] / det2;
+    float inv = 1.0f / det3;
+    float i0[3] = { c00 * inv, (m[9] * m[2] - m[10] * m[1]) * inv, (m[1] * m[6] - m[2] * m[5]) * inv };
+    float i1[3] = { c01 * inv, (m[10] * m[0] - m[8] * m[2]) * inv, (m[2] * m[4] - m[0] * m[6]) * inv };
+    for (int i = 0; i < 3; ++i) {
+        s->right[i] = xu * i0[i] + xv * i1[i];
+        s->up[i]    = yu * i0[i] + yv * i1[i];
+    }
+    s->flip = (ge_f24(ge->regs[GE_CMD_XSCALE]) < 0.0f) != (ge_f24(ge->regs[GE_CMD_YSCALE]) < 0.0f);
+    return 1;
+}
+
+static void rect_clip_pos(const GeRectSpace *s, const float pos[3], float out[3])
+{
+    const float *m = s->view;
+    const float *p = s->proj;
+
+    float x = m[0] * pos[0] + m[4] * pos[1] + m[8]  * pos[2] + m[12];
+    float y = m[1] * pos[0] + m[5] * pos[1] + m[9]  * pos[2] + m[13];
+    float z = m[2] * pos[0] + m[6] * pos[1] + m[10] * pos[2] + m[14];
+
+    out[0] = p[0] * x + p[4] * y + p[8] * z + p[12];
+    out[1] = p[1] * x + p[5] * y + p[9] * z + p[13];
+    out[2] = p[11] * z + p[15];
+}
+
+/*
+ * Turn the two corners of a rectangle into four: first, across, down, second. If just one
+ * direction is flipped, the PSP turns the picture by 90 degrees instead of mirroring it.
+ */
+static void expand_rect(const GeRectSpace *s, const GeVertex src[2], GeVertex *out)
+{
+    const GeVertex *v0 = &src[0];
+    const GeVertex *v1 = &src[1];
+    GeVertex        q[3] = { *v1, *v1, *v1 };
+
+    int flip = (v0->pos[0] > v1->pos[0]) != (v0->pos[1] > v1->pos[1]);
+    q[0].pos[0] = q[2].pos[0] = v0->pos[0];
+    q[0].pos[1] = q[1].pos[1] = v0->pos[1];
+
+    if (s != NULL) {
+        float a[3], b[3];
+        rect_clip_pos(s, v0->pos, a);
+        rect_clip_pos(s, v1->pos, b);
+        if (a[2] > 0.0f && b[2] > 0.0f) {
+            float dx = a[0] * b[2] / a[2] - b[0];
+            float dy = a[1] * b[2] / a[2] - b[1];
+            for (int i = 0; i < 3; ++i) {
+                q[1].pos[i] = v1->pos[i] + dy * s->up[i];
+                q[2].pos[i] = v1->pos[i] + dx * s->right[i];
+                q[0].pos[i] = q[2].pos[i] + dy * s->up[i];
+            }
+            flip = ((dx > 0.0f) != (dy > 0.0f)) != s->flip;
+        }
+    }
+
+    q[0].uv[0] = v0->uv[0];
+    q[0].uv[1] = v0->uv[1];
+    q[1].uv[0] = flip ? v0->uv[0] : v1->uv[0];
+    q[1].uv[1] = flip ? v1->uv[1] : v0->uv[1];
+    q[2].uv[0] = flip ? v1->uv[0] : v0->uv[0];
+    q[2].uv[1] = flip ? v0->uv[1] : v1->uv[1];
+
+    ge_copy_vert_wc(&out[0], &q[0]);
+    ge_copy_vert_wc(&out[1], &q[1]);
+    ge_copy_vert_wc(&out[2], &q[2]);
+    ge_copy_vert_wc(&out[3], v1);
+}
 
 static void submit_draw(GxmGeCtx *c, uint32_t prim_type, const GeVertex *src_verts,
                         uint32_t vcount, int through, int has_vcol, int has_valpha)
@@ -5145,6 +5745,11 @@ static void submit_draw(GxmGeCtx *c, uint32_t prim_type, const GeVertex *src_ver
     if (add_verts == 0U || add_idxs == 0U)
         return;
 
+    GeRectSpace  space;
+    GeRectSpace *rs = NULL;
+    if (prim_type == GE_PRIM_RECTANGLES && !through && rect_space_init(ge, &space))
+        rs = &space;
+
     /* Always break batch when vertex-color or vertex-alpha presence changes (keeps const_alpha_val exact!) */
     int vcol_mismatch = (c->batch_has_vcol != has_vcol) || (c->batch_has_valpha != has_valpha);
 
@@ -5178,28 +5783,8 @@ static void submit_draw(GxmGeCtx *c, uint32_t prim_type, const GeVertex *src_ver
             uint32_t quads = vcount >> 1;
 
             for (uint32_t q = 0; q < quads; ++q) {
-                const GeVertex *v0 = &src_verts[q * 2U + 0U];
-                const GeVertex *v1 = &src_verts[q * 2U + 1U];
-                uint32_t lb = q * 4U;
-                uint32_t gb = base + lb;
-                GeVertex qv;
-
-                qv = *v1;
-                qv.pos[0] = v0->pos[0]; qv.pos[1] = v0->pos[1];
-                qv.uv[0]  = v0->uv[0];  qv.uv[1]  = v0->uv[1];
-                ge_copy_vert_wc(&vw[lb + 0U], &qv);
-
-                qv = *v1;
-                qv.pos[0] = v1->pos[0]; qv.pos[1] = v0->pos[1];
-                qv.uv[0]  = v1->uv[0];  qv.uv[1]  = v0->uv[1];
-                ge_copy_vert_wc(&vw[lb + 1U], &qv);
-
-                qv = *v1;
-                qv.pos[0] = v0->pos[0]; qv.pos[1] = v1->pos[1];
-                qv.uv[0]  = v0->uv[0];  qv.uv[1]  = v1->uv[1];
-                ge_copy_vert_wc(&vw[lb + 2U], &qv);
-
-                ge_copy_vert_wc(&vw[lb + 3U], v1);
+                uint32_t gb = base + q * 4U;
+                expand_rect(rs, &src_verts[q * 2U], &vw[q * 4U]);
 
                 iw[q * 6U + 0U] = (uint16_t)(gb + 0U);
                 iw[q * 6U + 1U] = (uint16_t)(gb + 1U);
@@ -5241,17 +5826,8 @@ static void submit_draw(GxmGeCtx *c, uint32_t prim_type, const GeVertex *src_ver
         uint16_t *gpu_i = (uint16_t *)geAllocIndices(c, quads * 6U * sizeof(uint16_t));
         if (!gpu_v || !gpu_i) return;
         for (uint32_t q = 0; q < quads; ++q) {
-            const GeVertex *v0 = &src_verts[q * 2U + 0U];
-            const GeVertex *v1 = &src_verts[q * 2U + 1U];
             uint32_t b = q * 4U;
-            GeVertex qv;
-            qv = *v1; qv.pos[0] = v0->pos[0]; qv.pos[1] = v0->pos[1]; qv.uv[0] = v0->uv[0]; qv.uv[1] = v0->uv[1];
-            ge_copy_vert_wc(&gpu_v[b + 0U], &qv);
-            qv = *v1; qv.pos[0] = v1->pos[0]; qv.pos[1] = v0->pos[1]; qv.uv[0] = v1->uv[0]; qv.uv[1] = v0->uv[1];
-            ge_copy_vert_wc(&gpu_v[b + 1U], &qv);
-            qv = *v1; qv.pos[0] = v0->pos[0]; qv.pos[1] = v1->pos[1]; qv.uv[0] = v0->uv[0]; qv.uv[1] = v1->uv[1];
-            ge_copy_vert_wc(&gpu_v[b + 2U], &qv);
-            ge_copy_vert_wc(&gpu_v[b + 3U], v1);
+            expand_rect(rs, &src_verts[q * 2U], &gpu_v[b]);
             gpu_i[q * 6U + 0U] = (uint16_t)(b + 0U); gpu_i[q * 6U + 1U] = (uint16_t)(b + 1U); gpu_i[q * 6U + 2U] = (uint16_t)(b + 2U);
             gpu_i[q * 6U + 3U] = (uint16_t)(b + 2U); gpu_i[q * 6U + 4U] = (uint16_t)(b + 1U); gpu_i[q * 6U + 5U] = (uint16_t)(b + 3U);
         }
@@ -5294,13 +5870,13 @@ static void submit_draw(GxmGeCtx *c, uint32_t prim_type, const GeVertex *src_ver
         if (__builtin_expect(c->ge.clut_pend_load != 0U, 0))
             ge_commit_pending_clut_if_indexed(c);
         ge_submit_enqueue_draw(c, &c->ge, gxm_prim, (prim_type == GE_PRIM_RECTANGLES),
-                               gpu_v, draw_i, i_count, through, has_vcol, has_valpha, 0U);
+                               gpu_v, draw_i, i_count, through, has_vcol, has_valpha, NULL);
     } else {
         __asm__ volatile("dsb sy" ::: "memory");
         c->c2_wc_dirty = 0U;
         ge_prepare_vram_textures(c, &c->ge);
         submit_gpu_draw(c, &c->ge, gxm_prim, (prim_type == GE_PRIM_RECTANGLES),
-                        gpu_v, draw_i, i_count, through, has_vcol, has_valpha, 0U, NULL);
+                        gpu_v, draw_i, i_count, through, has_vcol, has_valpha, NULL);
     }
 }
 
@@ -6792,7 +7368,7 @@ int geSubmitWorkerThread(SceSize args, void *argp)
                 submit_gpu_draw(c, sge, pkt->gxm_prim, pkt->is_rects,
                                 pkt->gpu_v, pkt->gpu_i, pkt->icount,
                                 pkt->through, pkt->has_vcol, pkt->has_valpha,
-                                pkt->raw, pkt->raw_uv);
+                                (pkt->raw.format != 0U) ? &pkt->raw : NULL);
                 GE_DEBUG_MARK(AFTER);
                 c->sub_exec_targets   = NULL;
 
@@ -8593,11 +9169,11 @@ static __attribute__((noinline)) void vjob_decode_morph(const GeVjob * restrict 
 }
 
 /* Indices of a job whose triangles have to face the other way than those of its batch */
-static __attribute__((noinline)) void emit_flipped_triangles(const GeVjob * restrict job, uint32_t ptype,
+static __attribute__((noinline)) void emit_flipped_triangles(const GeVjob * restrict job, uint32_t ptype, uint32_t idxs,
                                                              const GeVjobIndices * restrict ix)
 {
     uint16_t *iw   = job->iw;
-    uint32_t  tris = job->add_idxs / 3U;
+    uint32_t  tris = idxs / 3U;
 
     for (uint32_t t = 0; t < tris; ++t, iw += 3U) {
         uint32_t v[3];
@@ -8641,8 +9217,165 @@ static const GeVjob *vjob_gather(const GeVjob *job, const GeVjobIndices *ix, GeV
 
     *plain              = *job;
     plain->src          = buf;
-    plain->vtype_flags &= ~GE_VJOB_FLAG_INDEXED;
+    plain->vtype_flags &= ~(GE_VJOB_FLAG_INDEXED | GE_VJOB_FLAG_WIDE | GE_VJOB_FLAG_GATHER);
     return plain;
+}
+
+/* Triangle indices of a PRIM command, 0 when it makes none */
+static inline uint32_t ge_triangle_indices(uint32_t ptype, uint32_t vcount)
+{
+    if (ptype == GE_PRIM_TRIANGLES)
+        return (vcount / 3U) * 3U;
+    return (vcount >= 3U) ? (vcount - 2U) * 3U : 0U;
+}
+
+static void emit_run_indices(const GeVjob * restrict job, const GeVjobIndices * restrict run)
+{
+    static const GeVjobIndices none = { NULL, 0U, 0U, 0U };
+
+    const uint32_t *cmds = (const uint32_t *)(const void *)run->src;
+    GeVjob          prim;
+    prim.iw   = job->iw;
+    prim.base = job->base;
+
+    for (uint32_t i = 0; i < run->first; ++i) {
+        uint32_t ptype  = (cmds[i] >> 16) & 7U;
+        uint32_t vcount = cmds[i] & 0xFFFFU;
+        uint32_t idxs   = ge_triangle_indices(ptype, vcount);
+
+        prim.add_idxs = (uint16_t)idxs;
+        if (idxs != 0U && (job->vtype_flags & GE_VJOB_FLAG_FLIP) != 0U)
+            emit_flipped_triangles(&prim, ptype, idxs, &none);
+        else if (idxs != 0U)
+            emit_nonidx_indices(prim.iw, ptype, vcount, prim.base, idxs);
+        prim.iw   += idxs;
+        prim.base  = (uint16_t)(prim.base + vcount);
+    }
+}
+
+static void bernstein3(float t, float b[4])
+{
+    float u = 1.0f - t;
+    b[0] = u * u * u;
+    b[1] = 3.0f * t * u * u;
+    b[2] = 3.0f * t * t * u;
+    b[3] = t * t * t;
+}
+
+static uint32_t ge_vtype_stride(uint32_t vtype)
+{
+    GeVtypeLayout l;
+    decode_vtype_layout(vtype, &l);
+    return l.stride;
+}
+
+static inline uint32_t ge_vtype_bones(uint32_t vtype)
+{
+    return ((vtype >> 9) & 3U) ? ((vtype >> 14) & 7U) + 1U : 0U;
+}
+
+/* A control point of a curved surface, or the sum of some: position and U, normal and V, colour */
+typedef struct {
+    float32x4_t pos_u;
+    float32x4_t nrm_v;
+    float32x4_t colour;
+} GePatchPoint;
+
+static inline GePatchPoint patch_mix(const GePatchPoint *p, uint32_t step, const float w[4])
+{
+    float32x4_t  f   = vld1q_f32(w);
+    float32x2_t  lo  = vget_low_f32(f);
+    float32x2_t  hi  = vget_high_f32(f);
+    GePatchPoint out = {
+        vmulq_lane_f32(p[0].pos_u,  lo, 0),
+        vmulq_lane_f32(p[0].nrm_v,  lo, 0),
+        vmulq_lane_f32(p[0].colour, lo, 0)
+    };
+
+    out.pos_u  = vmlaq_lane_f32(out.pos_u,  p[step].pos_u,       lo, 1);
+    out.nrm_v  = vmlaq_lane_f32(out.nrm_v,  p[step].nrm_v,       lo, 1);
+    out.colour = vmlaq_lane_f32(out.colour, p[step].colour,      lo, 1);
+    out.pos_u  = vmlaq_lane_f32(out.pos_u,  p[2U * step].pos_u,  hi, 0);
+    out.nrm_v  = vmlaq_lane_f32(out.nrm_v,  p[2U * step].nrm_v,  hi, 0);
+    out.colour = vmlaq_lane_f32(out.colour, p[2U * step].colour, hi, 0);
+    out.pos_u  = vmlaq_lane_f32(out.pos_u,  p[3U * step].pos_u,  hi, 1);
+    out.nrm_v  = vmlaq_lane_f32(out.nrm_v,  p[3U * step].nrm_v,  hi, 1);
+    out.colour = vmlaq_lane_f32(out.colour, p[3U * step].colour, hi, 1);
+    return out;
+}
+
+/*
+ * Turn a Bezier surface into one grid of vertices. Neighbouring patches share their border. The
+ * control points may have any vertex format, so they are decoded like all other vertices first.
+ */
+static __attribute__((noinline)) void vjob_draw_patch(const float (* restrict bones)[12], const GeVjob * restrict job,
+                                                      uint32_t key, uint32_t *last_vtype, GeVtypeLayout *last_vlayout)
+{
+    uint32_t     ucnt = key & 0xFFU;
+    uint32_t     vcnt = (key >> 8) & 0xFFU;
+    uint32_t     udiv = (key >> 16) & 0xFFU;
+    uint32_t     vdiv = key >> 24;
+    uint32_t     cols = (ucnt - 1U) / 3U * udiv;
+    uint32_t     rows = (vcnt - 1U) / 3U * vdiv;
+    GeVertex     decoded[GE_PATCH_MAX_POINTS] __attribute__((aligned(32)));
+    GePatchPoint points[GE_PATCH_MAX_POINTS];
+    GePatchPoint line[GE_PATCH_MAX_POINTS / 4U];
+    float        bu[GE_PATCH_MAX_PIECES + 1U][4];
+
+    GeVjob ctrl = *job;
+    ctrl.vdst      = decoded;
+    ctrl.vcount    = (uint16_t)(ucnt * vcnt);
+    ctrl.add_verts = ctrl.vcount;
+    if (!vjob_decode_common(bones, &ctrl)) {
+        ctrl.vtype_flags &= ~(GE_VTYPE_INDEX_BITS | 0xFF000000U) | GE_VJOB_FLAG_REV_NRM | GE_VJOB_FLAG_NEED_NRM |
+                            GE_VJOB_FLAG_UV_ID;
+        vjob_decode_generic(bones, &ctrl, last_vtype, last_vlayout);
+    }
+
+    for (uint32_t i = 0; i < ctrl.vcount; ++i) {
+        const GeVertex *v   = &decoded[i];
+        float32x4_t     nrm = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(v->nrm)));
+        uint16x8_t      col = vmovl_u8(vcreate_u8((uint64_t)v->col));
+        points[i].pos_u  = vsetq_lane_f32(v->uv[0], vld1q_f32(v->pos), 3);
+        points[i].nrm_v  = vsetq_lane_f32(v->uv[1], nrm, 3);
+        points[i].colour = vcvtq_f32_u32(vmovl_u16(vget_low_u16(col)));
+    }
+    for (uint32_t i = 0; i <= udiv; ++i)
+        bernstein3((float)i / (float)udiv, bu[i]);
+
+    GeVertex *out = job->vdst;
+    for (uint32_t y = 0; y <= rows; ++y) {
+        uint32_t vp = (y < rows) ? y / vdiv : y / vdiv - 1U;
+        float    bv[4];
+        bernstein3((float)(y - vp * vdiv) / (float)vdiv, bv);
+        for (uint32_t i = 0; i < ucnt; ++i)
+            line[i] = patch_mix(&points[vp * 3U * ucnt + i], ucnt, bv);
+
+        for (uint32_t x = 0; x <= cols; ++x, ++out) {
+            uint32_t     up  = (x < cols) ? x / udiv : x / udiv - 1U;
+            GePatchPoint p   = patch_mix(&line[up * 3U], 1U, bu[x - up * udiv]);
+            uint16x4_t   c16 = vqmovn_u32(vcvtq_u32_f32(vaddq_f32(p.colour, vdupq_n_f32(0.5f))));
+            uint32_t     col = vget_lane_u32(vreinterpret_u32_u8(vqmovn_u16(vcombine_u16(c16, c16))), 0);
+            float32x2_t  uv  = vzip_f32(vdup_lane_f32(vget_high_f32(p.pos_u), 1),
+                                        vdup_lane_f32(vget_high_f32(p.nrm_v), 1)).val[0];
+            ge_store_vert_lit_wc(out, uv, col, p.nrm_v, p.pos_u);
+        }
+    }
+
+    uint16_t *iw   = job->iw;
+    uint32_t  flip = ((job->vtype_flags & GE_VJOB_FLAG_FLIP) != 0U) ? 1U : 0U;
+    for (uint32_t y = 0; y < rows; ++y) {
+        for (uint32_t x = 0; x < cols; ++x, iw += 6U) {
+            uint32_t a = job->base + y * (cols + 1U) + x;
+            uint32_t c = a + cols + 1U;
+            iw[0U + flip] = (uint16_t)a;
+            iw[1U - flip] = (uint16_t)(a + 1U);
+            iw[2]         = (uint16_t)c;
+            iw[3U + flip] = (uint16_t)c;
+            iw[4U - flip] = (uint16_t)(a + 1U);
+            iw[5]         = (uint16_t)(c + 1U);
+        }
+    }
 }
 
 static inline void vjob_exec_one(
@@ -8671,13 +9404,28 @@ static inline void vjob_exec_one(
 
     static uint8_t s_gather[GE_VJOB_WORKERS][GE_VJOB_GATHER_BYTES] __attribute__((aligned(32)));
     GeVjob         plain;
-    if ((vf & GE_VJOB_FLAG_INDEXED) != 0U) {
-        GeVjobIndices ix;
-        __builtin_memcpy(&ix, &job->bone_idx[GE_VJOB_INDEXED_BONES], sizeof(ix));
-        if (ix.gather != 0U) {
-            job = vjob_gather(job, &ix, &plain, s_gather[w - c->vjob_w]);
-            vf  = job->vtype_flags;
+    GeVjobIndices  ix      = { NULL, 0U, 0U, 0U };
+    uint32_t       add_idx = job->add_idxs;
+    if ((vf & GE_VJOB_FLAG_INDEXED) != 0U && ge_vtype_bones(vtype) > GE_VJOB_INDEXED_BONES) {
+        ix.src   = (const uint8_t *)(uintptr_t)job->def_col;
+        ix.first = job->add_idxs;
+        ix.wide  = (vf & GE_VJOB_FLAG_WIDE) ? 1U : 0U;
+        add_idx  = ge_triangle_indices(ptype, job->vcount);
+        if ((vf & GE_VJOB_FLAG_GATHER) != 0U) {
+            ix.gather = (uint8_t)ge_vtype_stride(vtype);
+            vtype    &= ~GE_VJOB_FLAG_GATHER;
         }
+    } else if ((vf & GE_VJOB_FLAG_INDEXED) != 0U) {
+        __builtin_memcpy(&ix, &job->bone_idx[GE_VJOB_INDEXED_BONES], sizeof(ix));
+        if (ix.wide == GE_VJOB_PATCH) {
+            vjob_draw_patch(bones, job, (uint32_t)(uintptr_t)ix.src, last_vtype, last_vlayout);
+            return;
+        }
+    }
+    if (ix.gather != 0U) {
+        job    = vjob_gather(job, &ix, &plain, s_gather[w - c->vjob_w]);
+        vf     = job->vtype_flags;
+        ix.src = NULL;
     }
 
     if (job->vdst == NULL) {
@@ -8808,20 +9556,20 @@ static inline void vjob_exec_one(
         vjob_decode_generic(bones, job, last_vtype, last_vlayout);
     }
 
-    GeVjobIndices ix = { NULL, 0U, 0U, 0U };
-    if ((vf & GE_VJOB_FLAG_INDEXED) != 0U)
-        __builtin_memcpy(&ix, &job->bone_idx[GE_VJOB_INDEXED_BONES], sizeof(ix));
-
+    if (ix.wide == GE_VJOB_RUN) {
+        emit_run_indices(job, &ix);
+        return;
+    }
     if ((vf & GE_VJOB_FLAG_FLIP) != 0U) {
-        emit_flipped_triangles(job, ptype, &ix);
+        emit_flipped_triangles(job, ptype, add_idx, &ix);
         return;
     }
     if (ix.src != NULL) {
-        emit_indexed_indices(job->iw, ptype, ix.src, !ix.wide, job->vcount, job->add_idxs,
+        emit_indexed_indices(job->iw, ptype, ix.src, !ix.wide, job->vcount, add_idx,
                              ix.first, job->add_verts, job->base);
         return;
     }
-    emit_nonidx_indices(job->iw, ptype, job->vcount, job->base, job->add_idxs);
+    emit_nonidx_indices(job->iw, ptype, job->vcount, job->base, add_idx);
 }
 
 int geVjobWorkerThread(SceSize args, void *argp)
@@ -9362,8 +10110,8 @@ static __attribute__((noinline)) void ge_prim_other_counts(
     *out_kind  = kind;
 }
 
-/* Marks a batch of raw PSP vertices, so that no decoded draw ever joins it */
-#define GE_BATCH_KEY_RAW    (1U << 5)
+/* Marks a batch of raw PSP vertices, so that no decoded draw ever joins it. The bits below are bkey_hi */
+#define GE_BATCH_KEY_RAW    (1U << 6)
 
 /* Lowest and highest of a draw's indices */
 static inline void ge_index_range(const uint8_t *src, int wide, uint32_t count,
@@ -9380,6 +10128,24 @@ static inline void ge_index_range(const uint8_t *src, int wide, uint32_t count,
     *max_out = hi;
 }
 
+/* PSP RAM address of vertices at src, which the game sees at vphys. 0 = they are in video memory only */
+static inline uint32_t ge_ram_origin(const GxmGeCtx *c, uint32_t vphys, uint32_t bytes, const uint8_t *src)
+{
+    uint32_t from = (uint32_t)(uintptr_t)src - c->ram_vaddr_bias;
+    if (c->ram_cached_ok && (from - PSP_RAM_BASE) < (PSP_RAM_END - PSP_RAM_BASE))
+        return from;
+    if ((vphys - PSP_VRAM_BASE) >= (PSP_VRAM_END - PSP_VRAM_BASE))
+        return 0U;
+
+    uint32_t off = vphys & PSP_VRAM_MASK;
+    for (uint32_t i = 0; i < GE_STREAM_BLOCKS; ++i) {
+        const GeStreamBlock *b = &c->streams[i];
+        if (b->frame == c->frame_no + 1U && off >= b->off && off + bytes <= b->end)
+            return b->ram + (off - b->off);
+    }
+    return 0U;
+}
+
 /* Where the workers can read PSP memory, or NULL if only the parser can get at it */
 static inline const uint8_t *ge_vjob_source(GxmGeCtx *c, uint32_t phys, uint32_t bytes, uint32_t *flags)
 {
@@ -9394,6 +10160,40 @@ static inline const uint8_t *ge_vjob_source(GxmGeCtx *c, uint32_t phys, uint32_t
         *flags |= GE_VJOB_FLAG_SRC_RAM;
     return src;
 }
+
+/*
+ * No vertex lets anything shine through: the GPU can then leave out whatever a draw hides. Most
+ * games have alpha in their vertices and blending on all the time, but next to nothing uses it.
+ */
+static int ge_vertices_solid(const GeVtypeLayout *lp, const uint8_t *src, uint32_t vcount)
+{
+    static const uint16_t alpha_bits[3] = { 0x8000U, 0xF000U, 0xFF00U };
+
+    if (lp->col_fmt < 5U)
+        return 0;
+
+    uint32_t       stride = lp->stride;
+    uint32_t       bits   = alpha_bits[lp->col_fmt - 5U];
+    uint32_t       all    = bits;
+    const uint8_t *p      = src + lp->off_col + ((lp->col_fmt == 7U) ? 2U : 0U);
+    for (uint32_t i = 0; i < vcount && all == bits; ++i, p += stride) {
+        __builtin_prefetch(p + 128U, 0, 0);
+        all &= ge_read_u16(p);
+    }
+    return all == bits;
+}
+
+/* The same for the vertices about to join the open batch, as long as it matters */
+static inline void ge_batch_note_alpha(GxmGeCtx *c, const GeVtypeLayout *lp, const uint8_t *src, uint32_t vcount)
+{
+    if (lp->col_fmt >= 5U && lp->mrp_cnt == 1U && c->batch_solid_cnt == c->batch_vtx_count &&
+        ((c->ge.regs[GE_CMD_ABE] | c->ge.regs[GE_CMD_ATE]) & 1U) != 0U && ge_vertices_solid(lp, src, vcount))
+        c->batch_solid_cnt += vcount;
+}
+
+static int handle_prim_raw(
+    GxmGeCtx *c, const GeVtypeLayout *lp, uint32_t ptype, uint32_t vcount, uint32_t vaddr,
+    uint32_t kind, uint32_t add_verts, uint32_t add_idxs, const GePrimRun *run, const GeVjobIndices *ix);
 
 /*
  * Hand an indexed draw to the vertex workers. Monster Hunter Portable 3rd draws its characters
@@ -9413,7 +10213,7 @@ static __attribute__((noinline)) int handle_prim_indexed_async(
 
     if (c->vjob_cur_ptr == NULL || !c->ram_cached_ok || ptype == GE_PRIM_RECTANGLES ||
         (ge->regs[GE_CMD_CMODE] & 1U) != 0U || lp->mrp_cnt != 1U ||
-        lp->wgt_cnt > GE_VJOB_INDEXED_BONES)
+        (lp->wgt_cnt > GE_VJOB_INDEXED_BONES && (lp->col_fmt < 4U || ptype < GE_PRIM_TRIANGLES)))
         return 0;
 
     uint32_t       src_flags = 0U;
@@ -9434,9 +10234,22 @@ static __attribute__((noinline)) int handle_prim_indexed_async(
     uint32_t first, last;
     ge_index_range(isrc, wide, vcount, &first, &last);
 
+    add_verts           = last - first + 1U;
+    const uint8_t *vsrc = ge_vjob_source(c, vphys + first * lp->stride, add_verts * lp->stride, &src_flags);
+    if (vsrc == NULL)
+        return 0;
+
+    /* Some games move whole levels through video memory: the GPU can read them where they came from */
+    uint32_t from = (vcount >= GE_RAW_MIN_VERTS)
+                  ? ge_ram_origin(c, vphys + first * lp->stride, add_verts * lp->stride, vsrc) : 0U;
+    if (from != 0U) {
+        GeVjobIndices raw_ix = { isrc, (uint16_t)first, (uint8_t)wide, 0U };
+        if (handle_prim_raw(c, lp, ptype, vcount, from, kind, add_verts, add_idxs, NULL, &raw_ix))
+            return 1;
+    }
+
     /* Strips cut from one big mesh use few of the vertices between the first and the last */
     uint32_t gather = 0U;
-    add_verts       = last - first + 1U;
     if (add_verts > vcount) {
         if (vcount * lp->stride > GE_VJOB_GATHER_BYTES || lp->stride > 0xFFU)
             return 0;
@@ -9444,11 +10257,6 @@ static __attribute__((noinline)) int handle_prim_indexed_async(
         add_verts = vcount;
     }
     if (add_verts > GE_BATCH_MAX_VERTS)
-        return 0;
-
-    const uint8_t *vsrc = ge_vjob_source(c, vphys + first * lp->stride,
-                                         (last - first + 1U) * lp->stride, &src_flags);
-    if (vsrc == NULL)
         return 0;
 
     if (c->batch_active &&
@@ -9462,6 +10270,8 @@ static __attribute__((noinline)) int handle_prim_indexed_async(
                                            ge_valpha_class(lp)))
         return 1;
     c->batch_writer = 1U;
+    if (gather == 0U)
+        ge_batch_note_alpha(c, lp, vsrc, add_verts);
 
     uint32_t      base = c->batch_vtx_count;
     uint32_t      icur = c->batch_idx_count;
@@ -9496,8 +10306,15 @@ static __attribute__((noinline)) int handle_prim_indexed_async(
     j->vs          = ge->vscale;
     j->uo          = ge->uoffset;
     j->vo          = ge->voffset;
-    __builtin_memcpy(j->bone_idx, ge->bone_pub_slot, GE_VJOB_INDEXED_BONES * sizeof(uint16_t));
-    __builtin_memcpy(&j->bone_idx[GE_VJOB_INDEXED_BONES], &ix, sizeof(ix));
+    if (lp->wgt_cnt > GE_VJOB_INDEXED_BONES) {
+        __builtin_memcpy(j->bone_idx, ge->bone_pub_slot, sizeof(j->bone_idx));
+        j->def_col      = (uint32_t)(uintptr_t)isrc;
+        j->add_idxs     = (uint16_t)first;
+        j->vtype_flags |= (wide ? GE_VJOB_FLAG_WIDE : 0U) | ((gather != 0U) ? GE_VJOB_FLAG_GATHER : 0U);
+    } else {
+        __builtin_memcpy(j->bone_idx, ge->bone_pub_slot, GE_VJOB_INDEXED_BONES * sizeof(uint16_t));
+        __builtin_memcpy(&j->bone_idx[GE_VJOB_INDEXED_BONES], &ix, sizeof(ix));
+    }
 
     wr++;
     w->local_wr = wr;
@@ -9518,7 +10335,7 @@ static __attribute__((noinline)) int handle_prim_indexed_async(
  * reads the live data anyway, so a missed change is still drawn. Arrays the game rewrites all
  * the time have to be decoded at once though, because it may reuse them before the GPU is done.
  */
-static int ge_raw_is_settled(GxmGeCtx *c, uint32_t vaddr, const uint8_t *src, uint32_t vcount, uint32_t bytes)
+static GeRawSeen *ge_raw_settled(GxmGeCtx *c, uint32_t vaddr, const uint8_t *src, uint32_t vcount, uint32_t bytes)
 {
     uint32_t hash = 2166136261U;
     uint32_t step = (bytes / 6U) & ~3U;
@@ -9530,21 +10347,125 @@ static int ge_raw_is_settled(GxmGeCtx *c, uint32_t vaddr, const uint8_t *src, ui
     }
 
     static GeRawSeen s_seen[GE_RAW_SEEN_SLOTS];
-    GeRawSeen       *e = &s_seen[(((vaddr >> 2) ^ (vcount << 20)) * 2654435761U) >> 22];
+    GeRawSeen       *e = &s_seen[(((vaddr >> 2) ^ (vcount << 20)) * 2654435761U) >> 20];
     if (e->vaddr != vaddr || e->vcount != vcount || e->hash != hash) {
-        e->vaddr      = vaddr;
-        e->vcount     = vcount;
-        e->hash       = hash;
-        e->last_frame = c->frame_no;
-        e->frames     = 0U;
-        return 0;
+        e->vaddr       = vaddr;
+        e->vcount      = vcount;
+        e->hash        = hash;
+        e->last_frame  = c->frame_no;
+        e->frames      = 0U;
+        e->solid_until = 0U;
+        return NULL;
     }
     if (e->last_frame != c->frame_no) {
         e->last_frame = c->frame_no;
         if (e->frames < GE_RAW_MIN_FRAMES)
             e->frames++;
     }
-    return e->frames >= GE_RAW_MIN_FRAMES;
+    return (e->frames >= GE_RAW_MIN_FRAMES) ? e : NULL;
+}
+
+static int ge_raw_is_solid(const GxmGeCtx *c, GeRawSeen *e, const GeVtypeLayout *lp, const uint8_t *src, uint32_t vcount)
+{
+    if (e->solid_until == 0U || (int32_t)(e->solid_until - c->frame_no) <= 0) {
+        /* Not all arrays of a level in the same frame */
+        e->solid       = (uint32_t)ge_vertices_solid(lp, src, vcount);
+        e->solid_until = c->frame_no + GE_RAW_SOLID_FRAMES + ((e->hash >> 8) & (GE_RAW_SOLID_FRAMES - 1U));
+    }
+    return (int)e->solid;
+}
+
+
+/* Number of the raw format for these vertices, new ones included. 0 = too many of them */
+static uint32_t ge_raw_format(GxmGeCtx *c, const GeVtypeLayout *lp, uint32_t vtype)
+{
+    for (uint32_t i = 0; i < c->raw_format_count; ++i) {
+        if (c->raw_formats[i].vtype == vtype)
+            return i + 1U;
+    }
+    if (c->raw_format_count == GE_RAW_FORMATS)
+        return 0U;
+
+    GeRawFormat *f = &c->raw_formats[c->raw_format_count];
+    f->vtype   = vtype;
+    f->stride  = (uint8_t)lp->stride;
+    f->uv_fmt  = (uint8_t)lp->tex_fmt;
+    f->pos_fmt = (uint8_t)lp->pos_fmt;
+    f->col_fmt = (lp->col_fmt < 4U || lp->col_fmt == 7U) ? GE_RAW_COL_8888
+                                                         : (uint8_t)(GE_RAW_COL_565 + lp->col_fmt - 4U);
+    f->off_uv  = (lp->tex_fmt != 0U) ? (uint8_t)lp->off_tex : 0U;
+    f->off_col = (lp->col_fmt >= 4U) ? (uint8_t)lp->off_col : 0U;
+    f->off_pos = (uint8_t)lp->off_pos;
+    return ++c->raw_format_count;
+}
+
+/*
+ * Lighting is off, or all lights are ambient ones: nothing depends on the normals then. Returns 0,
+ * or 1 and the sum of the ambient colours.
+ */
+static int ge_lit_by_ambient(const GeState *ge, uint32_t *ambient)
+{
+    const uint32_t *r = ge->regs;
+
+    *ambient = ((r[GE_CMD_ALA] & 0xFFU) << 24) | (r[GE_CMD_ALC] & 0x00FFFFFFU);
+    if ((r[GE_CMD_LTE] & 1U) == 0U)
+        return 1;
+
+    for (uint32_t i = 0; i < 4U; ++i) {
+        if ((r[GE_CMD_LTE0 + i] & 1U) == 0U)
+            continue;
+
+        /* Directional, black, and not shiny either */
+        uint32_t type = r[GE_CMD_LT0 + i];
+        if (((type >> 8) & 3U) != 0U || (r[GE_CMD_DLC0 + i * 3U] & 0x00FFFFFFU) != 0U ||
+            ((type & 3U) == 1U && (r[GE_CMD_SLC0 + i * 3U] & 0x00FFFFFFU) != 0U))
+            return 0;
+
+        uint32_t more = r[GE_CMD_ALC0 + i * 3U];
+        for (uint32_t k = 0; k < 24U; k += 8U) {
+            if (((*ambient >> k) & 0xFFU) + ((more >> k) & 0xFFU) > 0xFFU)
+                return 0;
+        }
+        *ambient += more & 0x00FFFFFFU;
+    }
+    return 1;
+}
+
+/* What ge_lit_by_ambient() makes of the vertex colours */
+static void ge_raw_colour(const GeState *ge, int has_vcol, uint32_t light, GeRawDraw *draw)
+{
+    const uint32_t *r   = ge->regs;
+    uint32_t        mat = ge->cached_def_col;
+
+    if ((r[GE_CMD_LTE] & 1U) == 0U) {
+        draw->scale = has_vcol ? 0xFFFFFFFFU : 0U;
+        draw->bias  = has_vcol ? 0U : mat;
+        return;
+    }
+
+    draw->bias = r[GE_CMD_EMC] & 0x00FFFFFFU;
+    if (has_vcol && (r[GE_CMD_CMAT] & 1U) != 0U) {
+        draw->scale = light;
+        return;
+    }
+
+    draw->scale = 0U;
+    for (uint32_t i = 0; i < 32U; i += 8U) {
+        uint32_t sum = ((draw->bias >> i) & 0xFFU) + (((light >> i) & 0xFFU) * ((mat >> i) & 0xFFU) + 127U) / 255U;
+        draw->bias   = (draw->bias & ~(0xFFU << i)) | (((sum < 255U) ? sum : 255U) << i);
+    }
+}
+
+static inline void ge_vjob_set_run(GeVjob *j, const GePrimRun *run)
+{
+    GeVjobIndices ix = { (const uint8_t *)run->cmds, (uint16_t)run->prims, GE_VJOB_RUN, 0U };
+    if (run->patch != 0U) {
+        ix.src  = (const uint8_t *)(uintptr_t)run->patch;
+        ix.wide = GE_VJOB_PATCH;
+    }
+
+    __builtin_memcpy(&j->bone_idx[GE_VJOB_INDEXED_BONES], &ix, sizeof(ix));
+    j->vtype_flags |= GE_VJOB_FLAG_INDEXED;
 }
 
 /*
@@ -9554,52 +10475,77 @@ static int ge_raw_is_settled(GxmGeCtx *c, uint32_t vaddr, const uint8_t *src, ui
  */
 static __attribute__((noinline)) int handle_prim_raw(
     GxmGeCtx *c, const GeVtypeLayout *lp, uint32_t ptype, uint32_t vcount, uint32_t vaddr,
-    uint32_t kind, uint32_t add_verts, uint32_t add_idxs)
+    uint32_t kind, uint32_t add_verts, uint32_t add_idxs, const GePrimRun *run, const GeVjobIndices *ix)
 {
-    GeState *ge  = &c->ge;
-    uint32_t raw = 0U;
-    for (uint32_t i = 0; i < GE_RAW_FORMATS; ++i) {
-        if (g_ge_raw_formats[i].vtype == ge->cached_vtype)
-            raw = i + 1U;
-    }
+    GeState *ge    = &c->ge;
+    uint32_t vphys = vaddr & GE_ADDR_MASK;
+    uint32_t ambient;
 
     /* Perspective only: the depth of flat 2D draws is looked up in decoded vertices */
-    uint32_t vphys = vaddr & GE_ADDR_MASK;
-    if (raw == 0U || kind != GE_BATCH_TRIS || c->sh.raw_vp[raw - 1U] == NULL ||
-        (vphys & 3U) != 0U || (ge->cached_vjob_flags & GE_VJOB_FLAG_NEED_NRM) != 0U ||
-        (ge->regs[GE_CMD_TMAP] & 3U) != 0U || ge->proj[15] != 0.0f || c->vjob_cur_ptr == NULL)
+    if (kind != GE_BATCH_TRIS || lp->through != 0U || lp->wgt_fmt != 0U || lp->mrp_cnt != 1U || lp->pos_fmt == 0U ||
+        (vphys & 1U) != 0U || !ge_lit_by_ambient(ge, &ambient) ||
+        ge->proj[15] != 0.0f || c->vjob_cur_ptr == NULL)
         return 0;
 
-    const GeRawFormat *f = &g_ge_raw_formats[raw - 1U];
-    if (!ge_raw_is_settled(c, vphys, (const uint8_t *)(uintptr_t)(vphys + c->ram_vaddr_bias),
-                           vcount, vcount * f->stride))
+    /* A texture matrix may scale and shift, see fold_uv_matrix(). It replaces the other scale and offset */
+    float    folded[4];
+    uint32_t tmap = ge->regs[GE_CMD_TMAP];
+    if ((tmap & 3U) != 0U &&
+        ((tmap & 3U) != 1U || ((tmap >> 8) & 3U) != 1U || !fold_uv_matrix(ge->tgen, folded)))
         return 0;
 
-    float          unit  = f->uv_u16 ? (1.0f / 32768.0f) : 1.0f;
-    float          uv[4] = { ge->uscale * unit, ge->vscale * unit, ge->uoffset, ge->voffset };
-    const uint8_t *src   = (const uint8_t *)ge_psp_ram_ptr(vphys);
+    const uint8_t *cached = (const uint8_t *)(uintptr_t)(vphys + c->ram_vaddr_bias);
+    uint32_t       span   = (ix != NULL) ? add_verts : vcount;
+    GeRawSeen     *seen   = ge_raw_settled(c, vphys, cached, span, span * lp->stride);
+    if (seen == NULL)
+        return 0;
+
+    uint32_t           format = ge_raw_format(c, lp, ge->cached_vtype);
+    const GeRawFormat *f      = &c->raw_formats[format - 1U];
+    if (format == 0U || (c->sh.raw_failed & (1U << (format - 1U))) != 0U)
+        return 0;
+
+    static const float units[4] = { 0.0f, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
+
+    float          unit = units[f->uv_fmt];
+    GeRawDraw      draw = { format, 0U, 0U, { ge->uscale * unit, ge->vscale * unit, ge->uoffset, ge->voffset } };
+    const uint8_t *src  = (const uint8_t *)ge_psp_ram_ptr(vphys);
+    if ((tmap & 3U) != 0U) {
+        draw.uv[0] = unit;
+        draw.uv[1] = unit;
+        draw.uv[2] = 0.0f;
+        draw.uv[3] = 0.0f;
+    }
+    ge_raw_colour(ge, lp->col_fmt >= 4U, ambient, &draw);
+    int see_through = ge_raw_is_solid(c, seen, lp, cached, span) ? 0 : ge_valpha_class(lp);
+
+    /* The GPU wants 4-byte alignment: with 10 or 14 bytes per vertex, start one vertex earlier */
+    uint32_t skipped = (vphys & 3U) ? 1U : 0U;
+    if (skipped != 0U && (f->stride & 3U) != 2U)
+        return 0;
+    src       -= skipped * f->stride;
+    add_verts += skipped;
 
     /* Draws share a batch while their vertices lie within reach of 16-bit indices */
     uint32_t base = 0U;
     if (c->batch_active) {
         uint32_t delta = (uint32_t)(src - c->batch_raw_src);
         base = delta / f->stride;
-        if (c->batch_raw != raw || src < c->batch_raw_src || base * f->stride != delta ||
+        if (src < c->batch_raw_src || c->batch_has_valpha != see_through || base * f->stride != delta ||
             base + add_verts > 0xFFFFU || c->batch_idx_count + add_idxs > GE_BATCH_MAX_IDXS ||
-            __builtin_memcmp(uv, c->batch_raw_uv, sizeof(uv)) != 0) {
+            __builtin_memcmp(&draw, &c->batch_raw, sizeof(draw)) != 0) {
             c->last_flush_op = 0xF2U;
             geParserFlushBatch(c);
             base = 0U;
         }
     }
     if (!c->batch_active) {
-        if (!ge_batch_open(c, kind, 0, 1, ge_valpha_class(lp)))
+        if (!ge_batch_open(c, kind, 0, (lp->col_fmt >= 4U) ? 1 : 0, see_through))
             return 1;
         c->batch_key    |= GE_BATCH_KEY_RAW;
-        c->batch_raw     = raw;
+        c->batch_raw     = draw;
         c->batch_raw_src = src;
         c->batch_writer  = 1U;
-        __builtin_memcpy(c->batch_raw_uv, uv, sizeof(uv));
     }
 
     uint32_t      icur = c->batch_idx_count;
@@ -9619,8 +10565,14 @@ static __attribute__((noinline)) int handle_prim_raw(
     j->mem_epoch   = c->mem_epoch;
     j->vcount      = (uint16_t)vcount;
     j->add_verts   = (uint16_t)add_verts;
-    j->base        = (uint16_t)base;
+    j->base        = (uint16_t)(base + skipped);
     j->add_idxs    = (uint16_t)add_idxs;
+    if (run != NULL) {
+        ge_vjob_set_run(j, run);
+    } else if (ix != NULL) {
+        j->vtype_flags |= GE_VJOB_FLAG_INDEXED;
+        __builtin_memcpy(&j->bone_idx[GE_VJOB_INDEXED_BONES], ix, sizeof(*ix));
+    }
 
     wr++;
     w->local_wr = wr;
@@ -9632,15 +10584,39 @@ static __attribute__((noinline)) int handle_prim_raw(
     if (base + add_verts > c->batch_vtx_count)
         c->batch_vtx_count = base + add_verts;
     c->batch_idx_count = icur + add_idxs;
-    c->frame_draws++;
+    c->frame_draws += (run != NULL) ? run->prims : 1U;
     c->frame_verts += vcount;
     return 1;
 }
 
-static inline __attribute__((always_inline)) void handle_prim_impl(
-    GxmGeCtx * restrict c, uint32_t arg, int trace_only, int prof_f2)
+/*
+ * One batch has room for a strip of GE_STRIP_PIECE indices. Cut longer ones up, or the parser would
+ * have to convert them on its own: four strips of 5000 took 17 ms per frame. Two neighbours share
+ * two indices, and an even start keeps the winding.
+ */
+static void ge_draw_indexed(GxmGeCtx *c, const GeVtypeLayout *lp, uint32_t arg, uint32_t iaddr)
 {
-    uint32_t vcount = arg & 0xFFFFU;
+    uint32_t ptype = (arg >> 16) & 7U;
+    uint32_t left  = arg & 0xFFFFU;
+    uint32_t size  = (lp->idx_fmt == 1U) ? 1U : 2U;
+
+    while (ptype == GE_PRIM_TRIANGLE_STRIP && left > GE_STRIP_PIECE) {
+        uint32_t piece = (arg & ~0xFFFFU) | GE_STRIP_PIECE;
+        if (!handle_prim_indexed_async(c, lp, piece, iaddr))
+            handle_prim_indexed(c, lp, piece, iaddr);
+        iaddr += (GE_STRIP_PIECE - 2U) * size;
+        left  -= GE_STRIP_PIECE - 2U;
+    }
+
+    arg = (arg & ~0xFFFFU) | left;
+    if (!handle_prim_indexed_async(c, lp, arg, iaddr))
+        handle_prim_indexed(c, lp, arg, iaddr);
+}
+
+static inline __attribute__((always_inline)) void handle_prim_impl(
+    GxmGeCtx * restrict c, uint32_t arg, int trace_only, int prof_f2, const GePrimRun *run)
+{
+    uint32_t vcount = (run != NULL) ? run->verts : (arg & 0xFFFFU);
     if (__builtin_expect(vcount == 0U, 0))
         return;
     if (GE_DEBUG_RECORDING() && !trace_only)
@@ -9666,8 +10642,7 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
             ge_batch_check_dirty(c);
         if (prof_f2 && c->telem != NULL && c->telem->capturing_f2)
             telem_record_vtype(c, ge->cached_vtype, vcount);
-        if (!handle_prim_indexed_async(c, lp, arg, iaddr))
-            handle_prim_indexed(c, lp, arg, iaddr);
+        ge_draw_indexed(c, lp, arg, iaddr);
         return;
     }
 
@@ -9701,7 +10676,10 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
     const uint8_t *src_base   = NULL;
     uint32_t       src_ram_fl = 0U;
 
-    if (__builtin_expect((vphys - PSP_RAM_BASE) < (PSP_RAM_END - PSP_RAM_BASE) &&
+    if (run != NULL) {
+        src_base   = run->vertices;
+        src_ram_fl = run->src_ram;
+    } else if (__builtin_expect((vphys - PSP_RAM_BASE) < (PSP_RAM_END - PSP_RAM_BASE) &&
                          c->ram_cached_ok && req_vbytes <= (PSP_RAM_END - vphys), 1)) {
         src_base   = (const uint8_t *)(uintptr_t)(vphys + c->ram_vaddr_bias);
         src_ram_fl = GE_VJOB_FLAG_SRC_RAM;
@@ -9721,7 +10699,10 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
     uint32_t add_verts = 0U;
     uint32_t add_idxs  = 0U;
 
-    if (__builtin_expect(ptype == GE_PRIM_TRIANGLE_STRIP, 1)) {
+    if (run != NULL) {
+        add_verts = run->verts;
+        add_idxs  = run->idxs;
+    } else if (__builtin_expect(ptype == GE_PRIM_TRIANGLE_STRIP, 1)) {
         if (__builtin_expect(vcount >= 3U, 1)) {
             add_verts = vcount;
             add_idxs  = (vcount - 2U) * 3U;
@@ -9745,8 +10726,10 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
         return;
     }
 
-    if (vcount >= GE_RAW_MIN_VERTS && src_ram_fl != 0U && (vphys - PSP_RAM_BASE) < (PSP_RAM_END - PSP_RAM_BASE) &&
-        handle_prim_raw(c, lp, ptype, vcount, vaddr, kind, add_verts, add_idxs))
+    uint32_t from = (vcount >= GE_RAW_MIN_VERTS && (run == NULL || run->patch == 0U))
+                  ? ge_ram_origin(c, vphys, vcount * lp->stride, src_base) : 0U;
+    if (from != 0U &&
+        handle_prim_raw(c, lp, ptype, vcount, from, kind, add_verts, add_idxs, run, NULL))
         return;
 
     /* Fallthrough fast path (~95.6% of draws): batch already active and compatible */
@@ -9790,6 +10773,9 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
     uint64_t tv0 = 0ULL;
     if (prof_f2 && c->profile_this_frame)
         tv0 = sceKernelGetProcessTimeWide();
+
+    if (run == NULL || run->patch == 0U)
+        ge_batch_note_alpha(c, lp, src_base, add_verts);
 
     uint32_t base = c->batch_vtx_count;
     uint32_t icur = c->batch_idx_count;
@@ -9842,6 +10828,8 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
     j->add_verts   = (uint16_t)add_verts;
     j->base        = (uint16_t)base;
     j->add_idxs    = (uint16_t)add_idxs;
+    if (run != NULL)
+        ge_vjob_set_run(j, run);
 
     wr++;
     w->local_wr = wr;
@@ -9853,15 +10841,15 @@ static inline __attribute__((always_inline)) void handle_prim_impl(
 
     c->batch_vtx_count = base + add_verts;
     c->batch_idx_count = icur + add_idxs;
-    c->frame_draws++;
+    c->frame_draws += (run != NULL) ? run->prims : 1U;
     c->frame_verts += vcount;
     if (prof_f2 && c->profile_this_frame)
         c->prof_vtx_us += (sceKernelGetProcessTimeWide() - tv0);
 }
 
-static __attribute__((noinline)) void handle_prim_native_slow(GxmGeCtx *c, uint32_t arg)
+/* May the next PRIM take the short way through handle_prim_fast_native()? */
+static inline void ge_update_prim_fast_ok(GxmGeCtx *c)
 {
-    handle_prim_impl(c, arg, 0, 0);
     const GeState       *ge = &c->ge;
     const GeVtypeLayout *lp = &ge->cached_vlayout;
     c->prim_fast_ok = (c->batch_active &&
@@ -9877,6 +10865,94 @@ static __attribute__((noinline)) void handle_prim_native_slow(GxmGeCtx *c, uint3
                        lp->through == 0U &&
                        (ge->bone_dirty_mask & lp->need_bmask) == 0U &&
                        c->batch_key == (GE_BATCH_TRIS | lp->bkey_hi)) ? 1U : 0U;
+}
+
+static __attribute__((noinline)) void handle_prim_native_slow(GxmGeCtx *c, uint32_t arg)
+{
+    handle_prim_impl(c, arg, 0, 0, NULL);
+    ge_update_prim_fast_ok(c);
+}
+
+/*
+ * Find the vertices of a run. Returns how many bytes of them are in one piece, or 0 when workers
+ * cannot get at them. Small blocks streamed to eDRAM often stay where they came from.
+ */
+static uint32_t ge_run_resolve(GxmGeCtx *c, GePrimRun *run, uint32_t vaddr)
+{
+    uint32_t vphys = vaddr & GE_ADDR_MASK;
+
+    run->src_ram = GE_VJOB_FLAG_SRC_RAM;
+    if ((vphys - PSP_RAM_BASE) < (PSP_RAM_END - PSP_RAM_BASE)) {
+        run->vertices = (const uint8_t *)(uintptr_t)(vphys + c->ram_vaddr_bias);
+        return PSP_RAM_END - vphys;
+    }
+    if ((vphys - PSP_VRAM_BASE) >= (PSP_VRAM_END - PSP_VRAM_BASE) || c->vram_shadow == NULL)
+        return 0U;
+
+    uint32_t off  = vphys & PSP_VRAM_MASK;
+    uint32_t room = GE_VRAM_PAGE_SIZE - (off & (GE_VRAM_PAGE_SIZE - 1U));
+    for (uint32_t i = 0; i < c->xstart_ov_cnt; ++i) {
+        const GeXstartOv *ov = &c->xstart_ov[i];
+        if (off >= ov->off && off < ov->end) {
+            room = ov->end - off;
+            break;
+        }
+        if (ov->off > off && ov->off - off < room)
+            room = ov->off - off;
+    }
+
+    run->vertices = ge_prim_resolve_vram_src(c, vphys, room);
+    if (run->vertices == NULL)
+        return 0U;
+    if ((uint32_t)(run->vertices - c->vram_shadow) < PSP_VRAM_SIZE)
+        run->src_ram = 0U;
+    return room;
+}
+
+/*
+ * Draw the PRIM command before next together with as many as possible of those which follow.
+ * Returns how many of them that were, or 0 when it has to be drawn alone.
+ */
+static __attribute__((noinline)) uint32_t handle_prim_run(GxmGeCtx *c, uint32_t arg, const uint32_t *next, uint32_t left)
+{
+    GeState             *ge = &c->ge;
+    const GeVtypeLayout *lp = &ge->cached_vlayout;
+    GePrimRun            run;
+
+    /* Workers read the commands themselves: they must be in PSP RAM */
+    if (lp->stride == 0U || lp->idx_fmt != 0U || lp->mrp_cnt != 1U || (lp->need_bmask & 0xF0U) != 0U ||
+        !c->ram_cached_ok || c->vjob_cur_ptr == NULL || (ge->regs[GE_CMD_CMODE] & 1U) != 0U ||
+        (uint32_t)(uintptr_t)next - c->ram_cached_base >= PSP_RAM_END - PSP_RAM_BASE ||
+        ge_reads_own_target(ge->regs) || GE_DEBUG_RECORDING() || GE_DEBUG_SKIPPING())
+        return 0U;
+
+    uint32_t most = ge_run_resolve(c, &run, ge->vaddr) / lp->stride;
+    if (most > GE_RUN_MAX_VERTS)
+        most = GE_RUN_MAX_VERTS;
+
+    run.patch = 0U;
+    run.cmds  = next - 1;
+    run.prims = 0U;
+    run.verts = 0U;
+    run.idxs  = 0U;
+    for (uint32_t cmd = ((uint32_t)GE_CMD_PRIM << 24) | arg; ; cmd = next[run.prims - 1U]) {
+        uint32_t ptype  = (cmd >> 16) & 7U;
+        uint32_t vcount = cmd & 0xFFFFU;
+        if ((cmd >> 24) != GE_CMD_PRIM || ptype < GE_PRIM_TRIANGLES || ptype > GE_PRIM_TRIANGLE_FAN ||
+            run.verts + vcount > most)
+            break;
+        run.prims++;
+        run.verts += vcount;
+        run.idxs  += ge_triangle_indices(ptype, vcount);
+        if (run.prims > left)
+            break;
+    }
+    if (run.prims < 2U || run.idxs == 0U)
+        return 0U;
+
+    handle_prim_impl(c, (GE_PRIM_TRIANGLE_STRIP << 16) | run.verts, 0, 0, &run);
+    ge_update_prim_fast_ok(c);
+    return run.prims - 1U;
 }
 
 /*
@@ -9934,6 +11010,7 @@ static __attribute__((noinline, optimize("no-tree-slp-vectorize"))) void handle_
             }
 
             ge->vaddr = vaddr + vcount * step;
+            ge_batch_note_alpha(c, &ge->cached_vlayout, src_ptr, vcount);
 
             GeVjobWorker *w = (__builtin_expect((icur & 15U) == 0U && c->vjob_num_workers > 1U, 0))
                             ? ge_vjob_pick_worker(c)
@@ -9988,22 +11065,71 @@ slow_fallback:
 
 static __attribute__((noinline)) void handle_prim_fast(GxmGeCtx *c, uint32_t arg, int trace_only)
 {
-    handle_prim_impl(c, arg, trace_only, 0);
+    handle_prim_impl(c, arg, trace_only, 0, NULL);
 }
 
 static __attribute__((noinline)) void handle_prim_prof(GxmGeCtx *c, uint32_t arg, int trace_only)
 {
-    handle_prim_impl(c, arg, trace_only, 1);
+    handle_prim_impl(c, arg, trace_only, 1, NULL);
 }
 
 /* Cubic Bernstein basis for PSP BEZIER patches */
-static void bernstein3(float t, float b[4])
+
+/*
+ * Leave a Bezier surface to the vertex workers, in bands of a few patches. Returns 0 for the
+ * unusual ones.
+ */
+static int handle_bezier_async(GxmGeCtx *c, uint32_t arg)
 {
-    float u = 1.0f - t;
-    b[0] = u * u * u;
-    b[1] = 3.0f * t * u * u;
-    b[2] = 3.0f * t * t * u;
-    b[3] = t * t * t;
+    GeState             *ge   = &c->ge;
+    const GeVtypeLayout *lp   = ge_get_vtype_layout(ge);
+    uint32_t             ucnt = arg & 0xFFU;
+    uint32_t             vcnt = (arg >> 8) & 0xFFU;
+    uint32_t             udiv = ge->regs[GE_CMD_PSUB] & 0xFFU;
+    uint32_t             vdiv = (ge->regs[GE_CMD_PSUB] >> 8) & 0xFFU;
+
+    if (udiv < 1U) udiv = 1U;
+    if (vdiv < 1U) vdiv = 1U;
+    if (udiv > GE_PATCH_MAX_PIECES) udiv = GE_PATCH_MAX_PIECES;
+    if (vdiv > GE_PATCH_MAX_PIECES) vdiv = GE_PATCH_MAX_PIECES;
+
+    if (ucnt < 4U || vcnt < 4U || ucnt > GE_PATCH_MAX_POINTS / 4U ||
+        lp->stride == 0U || lp->through != 0U || lp->idx_fmt != 0U || lp->mrp_cnt != 1U ||
+        (lp->need_bmask & 0xF0U) != 0U || !c->ram_cached_ok || c->vjob_cur_ptr == NULL ||
+        (ge->regs[GE_CMD_CMODE] & 1U) != 0U || ge_reads_own_target(ge->regs) ||
+        GE_DEBUG_RECORDING() || GE_DEBUG_SKIPPING())
+        return 0;
+
+    uint32_t cols    = (ucnt - 1U) / 3U * udiv;
+    uint32_t patches = (vcnt - 1U) / 3U;
+    uint32_t most    = (GE_PATCH_MAX_POINTS / ucnt - 1U) / 3U;
+    uint32_t fit     = (GE_PATCH_MAX_VERTS / (cols + 1U) - 1U) / vdiv;
+    uint32_t vaddr   = ge->vaddr;
+    uint32_t stride  = lp->stride;
+    uint32_t row     = ucnt * stride;
+    GePrimRun run    = { 0 };
+
+    if (fit == 0U || ge_run_resolve(c, &run, vaddr) < vcnt * row)
+        return 0;
+    if (most > fit)
+        most = fit;
+
+    const uint8_t *first = run.vertices;
+    for (uint32_t vp = 0; vp < patches; vp += most) {
+        uint32_t n    = (patches - vp < most) ? patches - vp : most;
+        uint32_t rows = n * vdiv;
+
+        run.prims    = (vp == 0U) ? 1U : 0U;
+        run.verts    = (cols + 1U) * (rows + 1U);
+        run.idxs     = cols * rows * 6U;
+        run.patch    = GE_PATCH_KEY(ucnt, n * 3U + 1U, udiv, vdiv);
+        run.vertices = first + vp * 3U * row;
+        handle_prim_impl(c, (GE_PRIM_TRIANGLE_STRIP << 16) | run.verts, 0, 0, &run);
+    }
+
+    ge->vaddr = vaddr + vcnt * row;
+    ge_update_prim_fast_ok(c);
+    return 1;
 }
 
 static void handle_bezier_or_spline(GxmGeCtx *c, uint32_t arg, int is_spline, int trace_only)
@@ -10369,6 +11495,7 @@ static __attribute__((noinline)) void handle_bbox(GxmGeCtx *c, uint32_t count)
 
 /* The handler usually returns within this time: too short to go to sleep */
 #define GE_SUSPEND_SPIN_US      400ULL
+#define GE_SUSPEND_RETRY_US     50U
 
 static int raise_ge_callback_cbid(GxmGeCtx *c, GxmGeListSlot *slot, int32_t cbid,
                                   uint32_t kind, uint32_t sig_arg, uint32_t pc, int suspend)
@@ -10431,13 +11558,22 @@ static int raise_ge_callback_cbid(GxmGeCtx *c, GxmGeListSlot *slot, int32_t cbid
     }
 
     if (suspend && slot != NULL) {
-        uint64_t t0 = sceKernelGetProcessTimeWide();
+        uint64_t t0   = sceKernelGetProcessTimeWide();
+        uint64_t sent = 0ULL;
         while (slot->sig_ack != seq && c->running) {
             if (s->mode == GXM_GE_MODE_OFF || c->state_park_req)
                 break;
             uint64_t dt = sceKernelGetProcessTimeWide() - t0;
             if (dt > 200000ULL)
                 break;  /* 200ms watchdog */
+
+            /* The PSP side puts callbacks off while it is inside another interrupt: ask again */
+            if (s->irq_pending == 0U && s->cb_read != s->cb_write && dt - sent > GE_SUSPEND_RETRY_US) {
+                sent           = dt;
+                s->irq_pending = 1U;
+                __sync_synchronize();
+                sceCompatInterrupt(GXM_GE_VIRTUAL_INTR);
+            }
             if (dt < GE_SUSPEND_SPIN_US) {
                 __asm__ volatile("yield" ::: "memory");
                 continue;
@@ -10788,6 +11924,22 @@ static __attribute__((noinline)) const uint32_t *ge_dl_overlay_span(
  * address-taken in the hot command loop (true zero-spill ARM register allocation!).
  * Returns: 1 = word fetched, 0 = yielded/stalled, -1 = invalid pc.
  */
+/*
+ * A game may extend its list by a few commands at a time. Reading on means that all cores have to be
+ * done with PSP memory and empty their caches. Done 200 times over, that took half of the frame.
+ * From some point on, let a few of those steps gather first.
+ */
+static void ge_gather_list_steps(GxmGeCtx *c, const GxmGeListSlot *slot)
+{
+    if (c->frame_refills > GE_REFILLS_AT_ONCE) {
+        ge_vjob_publish_all(c);
+        while (c->running && slot->in_use && !c->state_park_req &&
+               sceKernelGetProcessTimeWide() - c->last_refill_us < GE_REFILL_SPACING_US)
+            __asm__ volatile("yield" ::: "memory");
+    }
+    c->last_refill_us = sceKernelGetProcessTimeWide();
+}
+
 static __attribute__((noinline)) int ge_exec_refill_or_stall(
     GxmGeCtx *c, GxmGeListSlot *slot, int trace_only, GeExecRefill *rf)
 {
@@ -10801,7 +11953,13 @@ static __attribute__((noinline)) int ge_exec_refill_or_stall(
         if (stall != 0U && pc == stall) {
             uint32_t live_stall = slot->stall_addr & GE_ADDR_MASK_WORD;
             if (live_stall != stall) {
-                stall = live_stall;
+                /* What comes now belongs on top of it */
+                if (!trace_only && geCopyIsWaiting(c)) {
+                    slot->list_addr = pc;
+                    return 0;
+                }
+                ge_gather_list_steps(c, slot);
+                stall = slot->stall_addr & GE_ADDR_MASK_WORD;
                 geInvalidateCachedPspRam(c);
                 if (++c->mem_epoch == 0U)
                     c->mem_epoch = 1U;
@@ -10836,7 +11994,12 @@ static __attribute__((noinline)) int ge_exec_refill_or_stall(
                 }
                 uint32_t new_stall = slot->stall_addr & GE_ADDR_MASK_WORD;
                 if (new_stall != stall) {
-                    stall = new_stall;
+                    if (geCopyIsWaiting(c)) {
+                        slot->list_addr = pc;
+                        return 0;
+                    }
+                    ge_gather_list_steps(c, slot);
+                    stall = slot->stall_addr & GE_ADDR_MASK_WORD;
                     geInvalidateCachedPspRam(c);
                     if (++c->mem_epoch == 0U)
                         c->mem_epoch = 1U;
@@ -10915,6 +12078,7 @@ static __attribute__((noinline)) int ge_exec_refill_or_stall(
                 rf->end  = p - 1U + (page_rem >> 2);
                 return 1;
             }
+            geVramListRead(c, off);
             if ((c->vram_page_valid & pmask) == 0U) {
                 uint32_t avail = 0U;
                 if (!gePspDataPtr(c, pc, 4U, &avail) || avail < 4U)
@@ -11087,6 +12251,8 @@ static __attribute__((noinline)) uint32_t ge_exec_signal(
     if (end_p && eavail >= 4U && ((end_w >> 24) == GE_CMD_END))
         pc += 4U;
 
+    c->sync_signal = (sig_op == GE_SIG_SYNC);
+
     uint32_t target28 = ((sig_arg << 16) | (end_arg & 0xFFFFU)) & GE_ADDR_MASK_WORD;
 
     switch (sig_op) {
@@ -11102,10 +12268,7 @@ static __attribute__((noinline)) uint32_t ge_exec_signal(
         break;
 
     case GE_SIG_SYNC:
-        if (!trace_only) {
-            geVfbEndScene(c);
-            sceGxmFinish(c->gxm);
-        }
+        /* Nothing to wait for: everything is drawn in order here. See ge_exec_finish() */
         break;
 
     case GE_SIG_JUMP:
@@ -11181,20 +12344,26 @@ static __attribute__((noinline)) uint32_t ge_exec_signal(
     return pc;
 }
 
+/*
+ * FINISH ends a list, except right after a sync signal: together they only wait until everything
+ * so far is drawn, and the list goes on. *goes_on tells which one it was.
+ */
 static __attribute__((noinline)) uint32_t ge_exec_finish(
-    GxmGeCtx *c, GxmGeListSlot *slot, uint32_t arg, int trace_only, uint32_t pc)
+    GxmGeCtx *c, GxmGeListSlot *slot, uint32_t arg, int trace_only, uint32_t pc, int *goes_on)
 {
     if (c->batch_active) {
         c->last_flush_op = GE_CMD_FINISH;
         geParserFlushBatch(c);
     }
+    *goes_on       = c->sync_signal;
+    c->sync_signal = 0;
     uint32_t fin_arg = arg & 0xFFFFU;
     uint32_t eavail  = 0U;
     const uint32_t *end_p = (const uint32_t *)gePspDataPtr(c, pc, 4U, &eavail);
     if (end_p && eavail >= 4U && ((*end_p >> 24) == GE_CMD_END))
         pc += 4U;
 
-    if (!trace_only) {
+    if (!trace_only && !*goes_on) {
         c->pending_fin_valid = 1;
         c->pending_fin_cbid  = slot->cbid;
         c->pending_fin_arg   = fin_arg;
@@ -11258,6 +12427,8 @@ static __attribute__((noinline)) void ge_exec_slot_epilogue(
         geVjobDrain(c);
     /* Merge overlays aliasing PSP RAM before Allegrex is told it may reuse that RAM */
     geVramShadowCommitOverlays(c);
+    if (!trace_only)
+        geVramGiveBack(c);
     if (++c->mem_epoch == 0U)
         c->mem_epoch = 1U;
 
@@ -11753,6 +12924,8 @@ static __attribute__((noinline)) void ge_exec_seek_slow(
         uint32_t page_rem = 0U;
 
         const uint32_t *p = ge_dl_overlay_span(c, off, &page_rem);
+        if (p == NULL)
+            geVramListRead(c, off);
         if (p != NULL || (c->vram_page_valid & pm) != 0U) {
             if (p == NULL) {
                 c->vram_dynamic_pages |= pm & ~c->vram_xstart_pages;
@@ -12057,12 +13230,22 @@ static inline __attribute__((always_inline)) void ge_exec_loop_impl(
             }
             GE_DEBUG_MARK2(2U);
             __builtin_prefetch(cur_ptr + 16U, 0, 0);
+            if (!record_hist && !trace_only && cur_ptr < cur_end && rem > 0U && (*cur_ptr >> 24) == GE_CMD_PRIM) {
+                uint32_t left = (uint32_t)(cur_end - cur_ptr);
+                uint32_t more = handle_prim_run(c, arg, cur_ptr, (left < rem) ? left : rem);
+                if (more != 0U) {
+                    cur_ptr += more;
+                    rem     -= more;
+                    goto after_prim;
+                }
+            }
             if (record_hist)
                 handle_prim_prof(c, arg, trace_only);
             else if (!trace_only)
                 handle_prim_fast_native(c, arg);
             else
                 handle_prim_fast(c, arg, 1);
+        after_prim:
             GE_DEBUG_MARK2(1U);
             if (__builtin_expect(cur_ptr < cur_end && rem > 0U, 1)) {
                 uint32_t nw  = *cur_ptr;
@@ -12094,6 +13277,8 @@ static inline __attribute__((always_inline)) void ge_exec_loop_impl(
             break;
 
         case GE_CMD_BEZIER:
+            if (!trace_only && handle_bezier_async(c, arg))
+                break;
             if (c->batch_active) { c->last_flush_op = op; geParserFlushBatch(c); }
             handle_bezier_or_spline(c, arg, 0, trace_only);
             break;
@@ -12379,9 +13564,12 @@ static inline __attribute__((always_inline)) void ge_exec_loop_impl(
 
         case GE_CMD_FINISH: {
             uint32_t cur_pc = (uint32_t)(uintptr_t)cur_ptr + pc_delta;
-            uint32_t fin_pc = ge_exec_finish(c, slot, arg, trace_only, cur_pc);
+            int      goes_on;
+            uint32_t fin_pc = ge_exec_finish(c, slot, arg, trace_only, cur_pc, &goes_on);
             cur_ptr  = cur_end = NULL;
             pc_delta = fin_pc;
+            if (goes_on)
+                break;
             exit_why = 3U;
             goto done_list;
         }

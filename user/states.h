@@ -23,8 +23,9 @@
 
 #include "../adrenaline_vita.h"
 
-#define MAX_STATES 32
+#define MAX_STATES 100 // The file names have two digits
 #define MAX_POSITION 3
+#define STATES_JUMP 10 // With left and right
 
 #define RIGHT_ARROW "\xE2\x96\xB6"
 #define LEFT_ARROW "\xE2\x97\x80"
@@ -59,6 +60,9 @@ typedef struct {
 typedef struct {
     int num;
     vita2d_texture *tex;
+    int tex_loaded; // Also set if loading it failed
+    uint32_t screenshot_offset;
+    uint32_t screenshot_size;
     char title[128];
     SceOff size;
     SceDateTime time;

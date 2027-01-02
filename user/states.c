@@ -211,6 +211,81 @@ static void freeThumbnail(vita2d_texture *tex) {
     free(tex);
 }
 
+static void loadThumbnail(AdrenalineStateEntry *state) {
+    char path[128];
+    makeSaveStatePath(path, state->num);
+
+    state->tex_loaded = 1;
+
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) {
+        return;
+    }
+
+    state->tex = createThumbnail();
+    if (state->tex) {
+        uint32_t size = state->screenshot_size;
+        if (size > SCREENSHOT_SIZE) {
+            size = SCREENSHOT_SIZE;
+        }
+
+        sceIoLseek(fd, state->screenshot_offset, SCE_SEEK_SET);
+        sceIoRead(fd, vita2d_texture_get_datap(state->tex), size);
+    }
+
+    sceIoClose(fd);
+}
+
+/*
+ * Only keep the thumbnails on the screen: all of them would take 13 MB, and a while to load.
+ */
+static void updateThumbnails(void) {
+    int waited = 0;
+
+    for (int i = 0; i < MAX_STATES; i++) {
+        int visible = (i >= base_pos && i < base_pos + MAX_POSITION);
+
+        if (!visible && states[i].tex_loaded) {
+            if (states[i].tex) {
+                if (!waited) {
+                    vita2d_wait_rendering_done();
+                    waited = 1;
+                }
+
+                freeThumbnail(states[i].tex);
+                states[i].tex = NULL;
+            }
+
+            states[i].tex_loaded = 0;
+        }
+    }
+
+    for (int i = base_pos; i < base_pos + MAX_POSITION; i++) {
+        if (states[i].num != -1 && !states[i].tex_loaded) {
+            loadThumbnail(&states[i]);
+        }
+    }
+}
+
+static void moveSelection(int delta) {
+    int num = base_pos + rel_pos + delta;
+    if (num < 0) {
+        num = 0;
+    } else if (num > MAX_STATES - 1) {
+        num = MAX_STATES - 1;
+    }
+
+    // Stay on the same row if possible
+    base_pos = num - rel_pos;
+    if (base_pos < 0) {
+        base_pos = 0;
+    } else if (base_pos > MAX_STATES - MAX_POSITION) {
+        base_pos = MAX_STATES - MAX_POSITION;
+    }
+
+    rel_pos = num - base_pos;
+}
+
 static void deleteState(int num) {
     char path[128];
     makeSaveStatePath(path, num);
@@ -316,15 +391,9 @@ int initStates(void) {
                             // Get title
                             strcpy(states[num].title, header.title);
 
-                            // Read framebuffer
-                            states[num].tex = createThumbnail();
-                            if (states[num].tex) {
-                                sceIoLseek(fd, header.screenshot_offset, SCE_SEEK_SET);
-                                sceIoRead(
-                                    fd, vita2d_texture_get_datap(states[num].tex),
-                                    header.screenshot_size
-                                );
-                            }
+                            // Where to find the screenshot, see loadThumbnail()
+                            states[num].screenshot_offset = header.screenshot_offset;
+                            states[num].screenshot_size = header.screenshot_size;
 
                             // Set file stat
                             SceIoStat stat;
@@ -396,7 +465,10 @@ void drawStates(void) {
             // Size
             char string[16];
             getSizeString(string, states[base_pos + i].size);
-            pgf_draw_text(250.0f, FONT_Y_LINE(4 + i * 5), WHITE, FONT_SIZE, string);
+            pgf_draw_textf(
+                250.0f, FONT_Y_LINE(4 + i * 5), WHITE, FONT_SIZE, "State %d, %s", base_pos + i,
+                string
+            );
         }
     }
 
@@ -500,6 +572,14 @@ void ctrlStates(void) {
             }
         }
 
+        if (hold_pad[PAD_LEFT] || hold_pad[PAD_LEFT_ANALOG_LEFT]) {
+            moveSelection(-STATES_JUMP);
+        }
+
+        if (hold_pad[PAD_RIGHT] || hold_pad[PAD_LEFT_ANALOG_RIGHT]) {
+            moveSelection(STATES_JUMP);
+        }
+
         if (released_pad[PAD_ENTER]) {
             open_options = 1;
             option_sel = 0;
@@ -514,5 +594,10 @@ void ctrlStates(void) {
                 option_mode = OPTION_MODE_EXIST;
             }
         }
+    }
+
+    // Saving or loading a state closes the menu, and the list with it
+    if (states) {
+        updateThumbnails();
     }
 }

@@ -23,6 +23,8 @@
  * UV scale/offset, linear fog, and exact PSP MINZ/MAXZ Z-clip remapping.
  */
 
+#include "ge_vcolour.cgh"
+
 struct GeVertIn {
     float3 pos : POSITION;
     float2 uv  : TEXCOORD0;
@@ -63,7 +65,7 @@ GeVertOut main(GeVertIn input)
     o.texProj = float3(input.uv.x * uUvScaleOff.x + uUvScaleOff.z,
                        input.uv.y * uUvScaleOff.y + uUvScaleOff.w,
                        1.0f);
-    o.col     = input.col;
+    o.col     = vertex_colour(input.col);
     o.specFog = float4(0.0f, 0.0f, 0.0f, fog);
     return o;
 }

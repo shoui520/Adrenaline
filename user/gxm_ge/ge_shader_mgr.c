@@ -64,15 +64,6 @@ static uint32_t pack_frag_key(enum GeFragProg kind, const SceGxmBlendInfo *bi)
          | ((uint32_t)(bi->alphaDst  & 0x0FU) << 24);
 }
 
-/* Unlit layouts with a texture coordinate, an RGBA8888 colour and a position */
-const GeRawFormat g_ge_raw_formats[GE_RAW_FORMATS] = {
-    /* vtype    stride col pos uv_u16 pos_s16 */
-    { 0x00011FU, 20U,  8U, 12U, 0U, 1U },
-    { 0x00011EU, 16U,  4U,  8U, 1U, 1U },
-    { 0x00019FU, 24U,  8U, 12U, 0U, 0U },
-    { 0x00019EU, 20U,  4U,  8U, 1U, 0U },
-};
-
 /* raw: layout of the PSP vertices the program reads, NULL for GeVertex */
 static int create_ge_vertex_prog(SceGxmShaderPatcher *patcher,
                                  SceGxmShaderPatcherId prog_id,
@@ -126,21 +117,36 @@ static int create_ge_vertex_prog(SceGxmShaderPatcher *patcher,
     stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
 
     if (raw != NULL) {
+        static const uint8_t integers[4] = {
+            SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_U8, SCE_GXM_ATTRIBUTE_FORMAT_U16, SCE_GXM_ATTRIBUTE_FORMAT_F32
+        };
+        static const uint8_t positions[4] = {
+            SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S8, SCE_GXM_ATTRIBUTE_FORMAT_S16, SCE_GXM_ATTRIBUTE_FORMAT_F32
+        };
+
         stream.stride = raw->stride;
         for (uint32_t i = 0; i < n; ++i) {
             switch (attrs[i].offset) {
             case offsetof(GeVertex, pos):
                 attrs[i].offset = raw->off_pos;
-                attrs[i].format = raw->pos_s16 ? SCE_GXM_ATTRIBUTE_FORMAT_S16 : SCE_GXM_ATTRIBUTE_FORMAT_F32;
+                attrs[i].format = positions[raw->pos_fmt];
                 break;
             case offsetof(GeVertex, uv):
-                attrs[i].offset = 0U;
-                attrs[i].format = raw->uv_u16 ? SCE_GXM_ATTRIBUTE_FORMAT_U16 : SCE_GXM_ATTRIBUTE_FORMAT_F32;
+                attrs[i].offset = raw->off_uv;
+                attrs[i].format = integers[raw->uv_fmt];
+                break;
+            case offsetof(GeVertex, nrm):
+                /* Raw vertices are unlit: whatever stands in for a normal has no effect */
+                attrs[i].offset = raw->off_pos;
+                attrs[i].format = positions[raw->pos_fmt];
                 break;
             default:
-                /* The colour. Raw vertices are unlit: whatever stands in for a normal has no effect */
                 attrs[i].offset = raw->off_col;
                 attrs[i].format = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
+                if (raw->col_fmt != GE_RAW_COL_8888) {
+                    attrs[i].format         = SCE_GXM_ATTRIBUTE_FORMAT_U16;
+                    attrs[i].componentCount = 1U;
+                }
                 break;
             }
         }
@@ -201,6 +207,8 @@ static void cache_vert_uniforms(const SceGxmProgram *p, GeVertUniforms *u)
     u->light_amb    = init_uni_slot(p, "uLightAmb");
     u->light_diff   = init_uni_slot(p, "uLightDiff");
     u->light_spec   = init_uni_slot(p, "uLightSpec");
+    u->colour_scale = init_uni_slot(p, "uColourScale");
+    u->colour_bias  = init_uni_slot(p, "uColourBias");
 }
 
 static void cache_frag_uniforms(const SceGxmProgram *p, GeFragUniforms *u)
@@ -244,25 +252,31 @@ SceGxmVertexProgram *geShaderMgrGetClipVert(GxmGeCtx *c, uint32_t idx, const GeV
     return sm->clip_vp[idx];
 }
 
-/*
- * The same program for PSP vertices of layout raw. clip_idx: which exact-scissor program (it
- * must exist already), or -1 for the plain unlit one. NULL when it cannot be made.
- */
-SceGxmVertexProgram *geShaderMgrGetRawVert(GxmGeCtx *c, uint32_t raw, int clip_idx)
+/* The unlit program for PSP vertices of raw_formats[format], or NULL when it cannot be made */
+SceGxmVertexProgram *geShaderMgrGetRawVert(GxmGeCtx *c, uint32_t format, int exact_clip, const GeVertUniforms **vu)
 {
-    GeShaderMgr          *sm   = &c->sh;
-    SceGxmVertexProgram **slot = (clip_idx < 0) ? &sm->raw_vp[raw] : &sm->raw_clip_vp[raw][clip_idx];
-    if (*slot != NULL)
-        return *slot;
+    GeShaderMgr         *sm   = &c->sh;
+    const GeRawFormat   *f    = &c->raw_formats[format];
+    uint32_t             clip = exact_clip ? 1U : 0U;
+    const SceGxmProgram *prog = (const SceGxmProgram *)g_ge_v_raw_vars[clip * GE_RAW_COLOURS + f->col_fmt];
 
-    SceGxmShaderPatcherId id   = (clip_idx < 0) ? sm->vp_id[GE_VP_3D_UNLIT] : sm->clip_id[clip_idx];
-    const void           *prog = (clip_idx < 0) ? (const void *)g_ge_v_3d_unlit_gxp
-                                                : (const void *)g_ge_v_clip_vars[clip_idx];
-    if (create_ge_vertex_prog(sm->patcher, id, (const SceGxmProgram *)prog, &g_ge_raw_formats[raw], slot) < 0) {
-        *slot = NULL;
-        geBootLog("[gxm_ge] no raw vertex program %u/%d\n", (unsigned)raw, clip_idx);
+    *vu = &sm->raw_vu[clip][f->col_fmt];
+    if (sm->raw_vp[clip][format] != NULL || (sm->raw_failed & (1U << format)) != 0U)
+        return sm->raw_vp[clip][format];
+
+    int err = 0;
+    if (sm->raw_id[clip][f->col_fmt] == NULL) {
+        err = sceGxmShaderPatcherRegisterProgram(sm->patcher, prog, &sm->raw_id[clip][f->col_fmt]);
+        cache_vert_uniforms(prog, &sm->raw_vu[clip][f->col_fmt]);
     }
-    return *slot;
+    if (err >= 0)
+        err = create_ge_vertex_prog(sm->patcher, sm->raw_id[clip][f->col_fmt], prog, f, &sm->raw_vp[clip][format]);
+    if (err < 0) {
+        sm->raw_vp[clip][format] = NULL;
+        sm->raw_failed          |= 1U << format;
+        geBootLog("[gxm_ge] no program for vertices %06X: 0x%08X\n", (unsigned)f->vtype, (unsigned)err);
+    }
+    return sm->raw_vp[clip][format];
 }
 
 int geShaderMgrInit(GxmGeCtx *c)
@@ -346,9 +360,6 @@ int geShaderMgrInit(GxmGeCtx *c)
         cache_vert_uniforms(vp_bin[i], &sm->vu[i]);
     }
 
-    for (uint32_t i = 0; i < GE_RAW_FORMATS; ++i)
-        (void)geShaderMgrGetRawVert(c, i, -1);
-
     /* Directional-lit variants fall back to the generic 4-light program individually */
     for (uint32_t i = 0; i < GE_VP_LIT_DIR_VARS; ++i) {
         const SceGxmProgram *prog = (const SceGxmProgram *)g_ge_v_lit_dir_vars[i];
@@ -374,7 +385,7 @@ int geShaderMgrInit(GxmGeCtx *c)
 
     /* Fragment variants are registered & patched on first use */
     for (uint32_t i = 0; i < sizeof(g_ge_f_vars) / sizeof(g_ge_f_vars[0]); ++i)
-        sm->fvar_slot[g_ge_f_vars[i].key] = (uint8_t)(i + 1U);
+        sm->fvar_slot[g_ge_f_vars[i].key] = (uint16_t)(i + 1U);
 
     /* ---- Cache fragment uniform handles ---- */
     for (uint32_t i = 0; i < GE_FP_COUNT; ++i)
@@ -534,6 +545,11 @@ void geShaderMgrTerm(GxmGeCtx *c)
         if (sm->clip_vp[i])
             sceGxmShaderPatcherReleaseVertexProgram(sm->patcher, sm->clip_vp[i]);
     }
+    for (uint32_t i = 0; i < 2U * GE_RAW_FORMATS; ++i) {
+        SceGxmVertexProgram *vp = sm->raw_vp[i / GE_RAW_FORMATS][i % GE_RAW_FORMATS];
+        if (vp)
+            sceGxmShaderPatcherReleaseVertexProgram(sm->patcher, vp);
+    }
 
     if (sm->native_fp)      sceGxmShaderPatcherReleaseFragmentProgram(sm->patcher, sm->native_fp);
     if (sm->clear_vp)       sceGxmShaderPatcherReleaseVertexProgram(sm->patcher, sm->clear_vp);
@@ -588,6 +604,8 @@ static GeFragVariant *frag_variant_acquire(GeShaderMgr *sm, uint32_t var_key)
     v->alpha_mask   = init_uni_slot(prog, "uAlphaMask");
     v->fix_a        = init_uni_slot(prog, "uFixA");
     v->fix_b        = init_uni_slot(prog, "uFixB");
+    v->step         = init_uni_slot(prog, "uStep");
+    v->top          = init_uni_slot(prog, "uTop");
     v->has_uniforms = (sceGxmProgramGetDefaultUniformBufferSize(prog) != 0U) ? 1U : 0U;
     v->registered   = 1U;
     return v;
@@ -639,7 +657,8 @@ static SceGxmFragmentProgram *frag_cache_get(GxmGeCtx *c, uint32_t key, uint32_t
 
     /* Programs that read the colour register declare its format themselves */
     int native = (var != GE_FVAR_NONE &&
-                  (GE_FVAR_KIND(var) == GE_FVK_ABSDIFF || GE_FVAR_KIND(var) == GE_FVK_EDGES));
+                  (GE_FVAR_KIND(var) == GE_FVK_ABSDIFF || GE_FVAR_KIND(var) == GE_FVK_EDGES ||
+                   GE_FVAR_KIND(var) == GE_FVK_STEPS));
     int err    = sceGxmShaderPatcherCreateFragmentProgram(sm->patcher, prog_id,
                                                        native ? SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED
                                                               : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,

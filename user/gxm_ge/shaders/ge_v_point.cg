@@ -62,8 +62,8 @@ GeVertOut main(GeVertIn input)
             sz = 0.5f - clamp(input.pos.z * (1.0f / 65535.0f), 0.0f, 1.0f);
         }
         o.pos     = float4(sx, sy, sz, 1.0f);
-        o.texProj = float3(input.uv.x * uUvScaleOff.x,
-                           input.uv.y * uUvScaleOff.y,
+        o.texProj = float3(input.uv.x * uUvScaleOff.x + uUvScaleOff.z,
+                           input.uv.y * uUvScaleOff.y + uUvScaleOff.w,
                            1.0f);
         o.specFog = float4(0.0f, 0.0f, 0.0f, 1.0f);
         return o;

@@ -73,7 +73,7 @@ static void ge_state_capture(GxmGeCtx *c)
 {
     s_snap.magic             = GE_STATE_MAGIC;
     s_snap.list_queue_len    = c->list_queue_len;
-    s_snap.vram_xstart_pages = c->vram_xstart_pages;
+    s_snap.vram_xstart_pages = c->vram_xstart_pages | c->vram_mixed_pages;
     s_snap.max_finished_seq  = c->max_finished_seq;
     s_snap.saved_ctx_slot    = c->saved_ctx_slot;
     s_snap.saved_ctx_valid   = c->saved_ctx_valid;
@@ -146,9 +146,9 @@ static void ge_state_adopt(GxmGeCtx *c, int have_snapshot)
         c->saved_ctx_valid   = s_snap.saved_ctx_valid;
         c->max_finished_seq  = s_snap.max_finished_seq;
         c->list_queue_len    = s_snap.list_queue_len;
-        c->vram_xstart_pages = s_snap.vram_xstart_pages;
         c->vram_shadow_valid = s_snap.vram_xstart_pages;
-        c->vram_page_valid   = s_snap.vram_xstart_pages;
+        geVramPagesAuthored(c, s_snap.vram_xstart_pages, 0);
+        c->vram_page_valid   = c->vram_xstart_pages;
         memcpy(c->list_queue, s_snap.list_queue, sizeof(c->list_queue));
         memcpy(c->slot_started, s_snap.slot_started, sizeof(c->slot_started));
         ge_state_forget_caches(&c->saved_ctx, flush_gen);

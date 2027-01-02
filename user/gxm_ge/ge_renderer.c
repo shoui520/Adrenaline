@@ -332,6 +332,12 @@ void geVramBounceInvalidate(GxmGeCtx *c)
     c->vram_dynamic_pages      = 0U;
     c->vram_static_data_pages  = 0U;
     c->vram_xstart_pages       = 0U;
+    c->vram_mixed_pages        = 0U;
+    c->vram_base_missing       = 0U;
+    c->vram_sum_pages          = 0U;
+    c->vram_owned_pages        = 0U;
+    c->vram_cpu_pages          = 0U;
+    c->vram_list_pages         = 0U;
     c->vjob_vram_pages         = 0U;
     c->sub_vram_pages          = 0U;
     c->vram_tex_pages          = 0U;
@@ -560,8 +566,25 @@ static void ge_set_native_clocks(GxmGeCtx *c, int boost)
 #define GE_DYN_HOT_CHANGES  3U
 #define GE_DYN_COOL_COPIES  3600U
 #define GE_DYN_AUDIT_PERIOD 8U
-#define GE_VRAM_PAGE_SIZE   65536U
 #define GE_BOUNCE_TAIL      64U
+
+/* Two running sums in four lanes: every changed word counts, and so does its place */
+static void ge_page_sum(const uint8_t *src, uint32_t sum[8])
+{
+    uint32x4_t a = vdupq_n_u32(1U);
+    uint32x4_t b = vdupq_n_u32(0U);
+
+    for (uint32_t i = 0; i < GE_VRAM_PAGE_SIZE; i += 32U) {
+        __builtin_prefetch(src + i + 192U, 0, 0);
+        uint32x4x2_t w = vld2q_u32((const uint32_t *)(src + i));
+        a = vaddq_u32(a, w.val[0]);
+        b = vaddq_u32(b, a);
+        a = vaddq_u32(a, w.val[1]);
+        b = vaddq_u32(b, a);
+    }
+    vst1q_u32(sum, a);
+    vst1q_u32(sum + 4, b);
+}
 
 /*
  * Bring a page up to date, writing only the lines that differ. Returns whether there were any.
@@ -589,8 +612,131 @@ static int ge_page_update(uint8_t *dst, const uint8_t *src)
     return changed;
 }
 
+/*
+ * Take over what the CPU changed in real eDRAM since base was made. Everything else in dst stays:
+ * block transfers of the GE are only carried out there. Returns whether anything was different.
+ *
+ * The page was last looked at right before the newest transfer, so the CPU came after it. Only what
+ * the hash had missed until now (late) may be older.
+ */
+static int ge_page_merge(uint8_t *dst, uint8_t *base, uint8_t *owned, int late, const uint8_t *src)
+{
+    int changed = 0;
+    for (uint32_t i = 0; i < GE_VRAM_PAGE_SIZE; i += 16U) {
+        __builtin_prefetch(src + i + 128U, 0, 0);
+        __builtin_prefetch(base + i + 128U, 0, 0);
+
+        uint32x4_t  now  = vld1q_u32((const uint32_t *)(src + i));
+        uint32x4_t  same = vceqq_u32(now, vld1q_u32((const uint32_t *)(base + i)));
+        uint32x2_t  all  = vand_u32(vget_low_u32(same), vget_high_u32(same));
+
+        if ((vget_lane_u32(all, 0) & vget_lane_u32(all, 1)) == 0U) {
+            uint32_t *d = (uint32_t *)(dst + i);
+            uint8_t   bit = (uint8_t)(1U << ((i >> 4) & 7U));
+            if (!late || (owned[i >> 7] & bit) == 0U) {
+                vst1q_u32(d, vbslq_u32(same, vld1q_u32(d), now));
+                owned[i >> 7] &= (uint8_t)~bit;
+            }
+            vst1q_u32((uint32_t *)(base + i), now);
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+/*
+ * Real eDRAM never sees what XSTART writes, so a page it wrote cannot simply be copied from there
+ * any more. Engines that stream their data put display lists of the CPU right next to it, though,
+ * and running outdated ones ends in garbage. So remember what the page looks like for the CPU.
+ */
+void geVramPagesAuthored(GxmGeCtx *c, uint32_t pages, int base_known)
+{
+    uint32_t todo = pages & ~(c->vram_mixed_pages | c->vram_xstart_pages);
+
+    if (todo == 0U || c->vram_shadow == NULL)
+        return;
+    if (c->vram_bounce_mtx_init)
+        sceKernelLockLwMutex(&c->vram_bounce_mtx, 1, NULL);
+
+    while (todo != 0U) {
+        uint32_t p   = (uint32_t)__builtin_ctz(todo);
+        uint32_t bit = 1U << p;
+        void    *mem = c->vram_base[p];
+        todo &= todo - 1U;
+
+        if (mem == NULL) {
+            SceUID uid = sceKernelAllocMemBlock("GxmGeVramBase", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                                GE_VRAM_PAGE_SIZE, NULL);
+            if (uid < 0 || sceKernelGetMemBlockBase(uid, &mem) < 0) {
+                if (uid >= 0)
+                    sceKernelFreeMemBlock(uid);
+                c->vram_xstart_pages |= bit;    /* without memory it belongs to the GE alone */
+                continue;
+            }
+            c->vram_base[p]     = (uint8_t *)mem;
+            c->vram_base_uid[p] = uid;
+        }
+        if (base_known)
+            sceClibMemcpy(mem, c->vram_shadow + (p << 16), GE_VRAM_PAGE_SIZE);
+        else
+            c->vram_base_missing |= bit;
+        sceClibMemset(c->vram_ge_owned[p], 0, sizeof(c->vram_ge_owned[p]));
+        c->vram_mixed_pages   |= bit;
+        c->vram_dynamic_pages |= bit;
+    }
+
+    if (c->vram_bounce_mtx_init)
+        sceKernelUnlockLwMutex(&c->vram_bounce_mtx, 1);
+}
+
+/* XSTART wrote [off, end) of vram_shadow */
+void geVramRangeWritten(GxmGeCtx *c, uint32_t off, uint32_t end)
+{
+    uint8_t *bits  = c->vram_ge_owned[0];
+    uint32_t first = off >> 4;
+    uint32_t last  = (end + 15U) >> 4;
+
+    if (last <= first)
+        return;
+    c->vram_owned_pages |= (0xFFFFFFFFU >> (31U - ((last - 1U) >> 12))) & (0xFFFFFFFFU << (first >> 12));
+
+    while (first < last && (first & 7U) != 0U) {
+        bits[first >> 3] |= (uint8_t)(1U << (first & 7U));
+        first++;
+    }
+    if (last - first >= 8U) {
+        sceClibMemset(bits + (first >> 3), 0xFF, (last - first) >> 3);
+        first += (last - first) & ~7U;
+    }
+    for (; first < last; ++first)
+        bits[first >> 3] |= (uint8_t)(1U << (first & 7U));
+}
+
+/*
+ * The hash of a page misses small changes, and a list that was not noticed is garbage to run. So
+ * pages with lists of the CPU are always compared as a whole.
+ */
+void geVramListRead(GxmGeCtx *c, uint32_t off)
+{
+    uint32_t p   = off >> 16;
+    uint32_t bit = 1U << p;
+
+    if (((c->vram_hot_pages | c->vram_xstart_pages) & bit) != 0U) {
+        c->vram_cpu_pages |= bit;
+        return;
+    }
+    if ((c->vram_mixed_pages & bit) != 0U && (c->vram_ge_owned[0][off >> 7] & (1U << ((off >> 4) & 7U))) != 0U)
+        return;
+    c->vram_hot_pages   |= bit;
+    c->vram_list_pages  |= bit;
+    c->vram_cpu_pages   |= bit;
+    c->vram_dyn_idle[p]  = 0U;
+    c->vram_page_valid  &= ~bit;
+}
+
 static void ge_dyn_page_changed(GxmGeCtx *c, uint32_t p)
 {
+    c->vram_cpu_pages  |= 1U << p;
     c->vram_dyn_idle[p] = 0U;
     if (c->vram_dyn_changes[p] < GE_DYN_HOT_CHANGES)
         c->vram_dyn_changes[p]++;
@@ -709,7 +855,6 @@ static void ge_shadow_refresh(GxmGeCtx *c, uint32_t pages)
     if (pages == 0U || c->vram_shadow == NULL)
         return;
 
-    ge_shadow_wait_readers(c);
     uint32_t src_base = VITA_PSP_VRAM_BOUNCE;
     if (c->ram_cached_ok) {
         kuCleanInvalidateLocalL1Dcache();
@@ -717,15 +862,42 @@ static void ge_shadow_refresh(GxmGeCtx *c, uint32_t pages)
     }
 
     uint32_t tracked = c->vram_shadow_valid & c->vram_dynamic_pages & ~c->vram_xstart_pages;
-    uint32_t m       = pages;
+
+    /* Most pages are the same as last time. Finding that out takes reading them, but nothing else */
+    uint32_t changed = 0U;
+    for (uint32_t m = pages; m != 0U; m &= m - 1U) {
+        uint32_t p   = (uint32_t)__builtin_ctz(m);
+        uint32_t bit = 1U << p;
+        uint32_t sum[8];
+
+        ge_page_sum((const uint8_t *)(uintptr_t)(src_base + (p << 16)), sum);
+        if (((c->vram_mixed_pages | tracked) & c->vram_sum_pages & ~c->vram_base_missing & bit) != 0U &&
+            __builtin_memcmp(sum, c->vram_sum[p], sizeof(sum)) == 0) {
+            ge_dyn_page_unchanged(c, p);
+            continue;
+        }
+        __builtin_memcpy(c->vram_sum[p], sum, sizeof(sum));
+        c->vram_sum_pages |= bit;
+        changed           |= bit;
+    }
+    if (changed != 0U)
+        ge_shadow_wait_readers(c);
+
+    uint32_t m = changed;
     while (m != 0U) {
         uint32_t       p   = (uint32_t)__builtin_ctz(m);
         uint8_t       *dst = c->vram_shadow + (p << 16);
         const uint8_t *src = (const uint8_t *)(uintptr_t)(src_base + (p << 16));
         m &= m - 1U;
 
-        if ((tracked & (1U << p)) != 0U) {
-            if (ge_page_update(dst, src))
+        if ((c->vram_base_missing & (1U << p)) != 0U) {
+            sceClibMemcpy(c->vram_base[p], src, GE_VRAM_PAGE_SIZE);
+            c->vram_base_missing &= ~(1U << p);
+            continue;
+        }
+        int mixed = ((c->vram_mixed_pages & (1U << p)) != 0U);
+        if (mixed || (tracked & (1U << p)) != 0U) {
+            if (mixed ? ge_page_merge(dst, c->vram_base[p], c->vram_ge_owned[p], (c->vram_audited >> p) & 1U, src) : ge_page_update(dst, src))
                 ge_dyn_page_changed(c, p);
             else
                 ge_dyn_page_unchanged(c, p);
@@ -765,7 +937,7 @@ static int ge_request_bounce(GxmGeCtx *c, uint32_t op, uint32_t off, uint32_t le
             uint32_t p1 = (end_o - 1U) >> 16;
             span_mask   = (0xFFFFFFFFU >> (31U - p1)) & (0xFFFFFFFFU << p0);
         }
-        ge_shadow_refresh(c, span_mask & (copied_mask | ~c->vram_shadow_valid));
+        ge_shadow_refresh(c, span_mask & (copied_mask | ~c->vram_shadow_valid | c->vram_base_missing));
     }
 
     ge_bounce_end(c, t0);
@@ -805,6 +977,55 @@ static int ge_request_pages_forced(GxmGeCtx *c, uint32_t pages)
     return ok;
 }
 
+/*
+ * Carry out the block transfers of the GE in real eDRAM, too, for pages it shares with the CPU.
+ * Otherwise the CPU could put back what real eDRAM still holds from before such a transfer, and
+ * there would be no change to notice. Engines that stream display lists do that.
+ */
+void geVramGiveBack(GxmGeCtx *c)
+{
+    uint32_t pages = c->vram_owned_pages & c->vram_cpu_pages & c->vram_mixed_pages & ~c->vram_base_missing;
+
+    if (pages == 0U || c->vram_shadow == NULL)
+        return;
+    geVramShadowCommitOverlays(c);
+    ge_bounce_begin(c, 1);
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+
+    while (pages != 0U) {
+        uint32_t p     = (uint32_t)__builtin_ctz(pages);
+        uint8_t *owned = c->vram_ge_owned[p];
+        int      ok    = 1;
+        pages &= pages - 1U;
+
+        for (uint32_t i = 0; i < GE_VRAM_PAGE_SIZE && ok; ) {
+            if ((i & 127U) == 0U && owned[i >> 7] == 0U) {
+                i += 128U;
+                continue;
+            }
+            uint32_t start = i;
+            while (i < GE_VRAM_PAGE_SIZE && (owned[i >> 7] & (1U << ((i >> 4) & 7U))) != 0U)
+                i += 16U;
+            if (i == start) {
+                i += 16U;
+                continue;
+            }
+
+            uint32_t       off = (p << 16) + start;
+            const uint8_t *src = c->vram_shadow + off;
+            sceClibMemcpy((void *)(uintptr_t)(VITA_PSP_VRAM_BOUNCE + off), src, i - start);
+            sceClibMemcpy(c->vram_base[p] + start, src, i - start);
+            __asm__ volatile("dsb sy" ::: "memory");
+            ok = ge_bounce_call(c, GXM_GE_VRAM_REQ_PULL, off, i - start);
+        }
+        if (!ok)
+            break;
+        sceClibMemset(owned, 0, sizeof(c->vram_ge_owned[p]));
+        c->vram_owned_pages &= ~(1U << p);
+    }
+    ge_bounce_end(c, t0);
+}
+
 /* Next cold dynamic page to verify in full, or 0 when none is due */
 static uint32_t ge_dyn_audit_page(GxmGeCtx *c, uint32_t cold)
 {
@@ -840,8 +1061,10 @@ static uint32_t ge_hot_pages_due(GxmGeCtx *c, uint32_t need)
 static int ge_request_pages(GxmGeCtx *c, uint32_t pages, int is_tex, uint32_t *copied_out)
 {
     uint32_t forced = pages & c->vram_hot_pages;
-    if (!is_tex)
-        forced |= ge_dyn_audit_page(c, pages & ~forced & c->vram_shadow_valid);
+    c->vram_audited     = is_tex ? 0U : ge_dyn_audit_page(c, pages & ~forced & c->vram_shadow_valid);
+    forced             |= c->vram_audited;
+    c->vram_audited    |= c->vram_list_pages & pages;
+    c->vram_list_pages &= ~pages;
 
     uint32_t cold   = pages & ~forced;
     uint32_t copied = forced;
@@ -1167,20 +1390,18 @@ void geFlushGpuRings(GxmGeCtx *c)
     }
     c->vtx_head      = 0U;
     c->idx_head      = 0U;
+    c->ring_spilled  = 0;
     c->st_vuni_valid = 0;
     c->st_funi_valid = 0;
 }
 
-void geSwapGeomRing(GxmGeCtx *c, volatile uint32_t *notif_ptr, uint32_t notif_val)
+/* Go on at the start of the other buffer, as soon as the GPU is done with what is in there */
+static void ge_next_geom_ring(GxmGeCtx *c)
 {
-    c->ring_notif_ptr[c->ring_idx] = notif_ptr;
-    c->ring_notif_val[c->ring_idx] = notif_val;
-
     uint32_t           next     = c->ring_idx ^ 1U;
     volatile uint32_t *wait_ptr = c->ring_notif_ptr[next];
     uint32_t           wait_val = c->ring_notif_val[next];
 
-    /* Wait ONLY if SGX543 hasn't yet finished the geometry from 2 frames ago */
     if (wait_ptr != NULL && wait_val != 0U && (int32_t)(*wait_ptr - wait_val) < 0) {
         c->dbg_stage = 9U;  /* ring_swap_wait */
         uint64_t tw0 = sceKernelGetProcessTimeWide();
@@ -1197,22 +1418,47 @@ void geSwapGeomRing(GxmGeCtx *c, volatile uint32_t *notif_ptr, uint32_t notif_va
     c->ring_notif_ptr[next] = NULL;
     c->ring_notif_val[next] = 0U;
 
-    c->ring_idx      = next;
-    c->vtx_pool      = c->vtx_pool_buf[next];
-    c->idx_pool      = c->idx_pool_buf[next];
-    c->vtx_head      = 0U;
-    c->idx_head      = 0U;
+    c->ring_idx = next;
+    c->vtx_pool = c->vtx_pool_buf[next];
+    c->idx_pool = c->idx_pool_buf[next];
+    c->vtx_head = 0U;
+    c->idx_head = 0U;
+}
+
+/* The frame is complete. notif: what the GPU reports when it has drawn it */
+void geSwapGeomRing(GxmGeCtx *c, volatile uint32_t *notif_ptr, uint32_t notif_val)
+{
+    c->ring_notif_ptr[c->ring_idx] = notif_ptr;
+    c->ring_notif_val[c->ring_idx] = notif_val;
+    if (c->ring_spilled) {
+        /* It used both. The next one begins where it ended */
+        c->ring_notif_ptr[c->ring_idx ^ 1U] = notif_ptr;
+        c->ring_notif_val[c->ring_idx ^ 1U] = notif_val;
+        c->ring_spilled                     = 0;
+    } else {
+        ge_next_geom_ring(c);
+    }
     c->st_vuni_valid = 0;
     c->st_funi_valid = 0;
 }
 
+/*
+ * Most frames fit into one buffer. Some need a little more: that used to end the scene and to wait
+ * for the GPU in the middle of every frame.
+ */
 void geEnsureRingSpace(GxmGeCtx *c, uint32_t vtx_bytes, uint32_t idx_bytes)
 {
     vtx_bytes = ge_align_up(vtx_bytes, 32U);
     idx_bytes = ge_align_up(idx_bytes, 32U);
-    if (c->vtx_head + vtx_bytes > GE_VTX_RING_SIZE ||
-        c->idx_head + idx_bytes > GE_IDX_RING_SIZE)
+    if (c->vtx_head + vtx_bytes <= GE_VTX_RING_SIZE && c->idx_head + idx_bytes <= GE_IDX_RING_SIZE)
+        return;
+
+    if (c->ring_spilled || ge_on_submit_core(c)) {
         geFlushGpuRings(c);
+        return;
+    }
+    ge_next_geom_ring(c);
+    c->ring_spilled = 1;
 }
 
 void *geAllocVerts(GxmGeCtx *c, uint32_t bytes)
@@ -1314,6 +1560,10 @@ static void publish_frame_stats(GxmGeCtx *c)
     c->frame_bbox_calls        = 0;
     c->frame_bbox_culled       = 0;
     c->scene_splits            = 0;
+    sceClibMemcpy(c->late_solid_last, c->late_solid, sizeof(c->late_solid_last));
+    sceClibMemset(c->late_solid, 0, sizeof(c->late_solid));
+    c->late_runs               = 0U;
+    c->late_open               = 0;
     c->frame_scenes            = 0;
     c->frame_clears_skipped    = 0;
     c->frame_zc_present        = 0;
@@ -1388,6 +1638,33 @@ static void list_queue_remove(GxmGeCtx *c, uint32_t slot_idx)
             return;
         }
     }
+}
+
+/*
+ * A copy that fills a whole screen buffer, made while the game is still writing the list that
+ * draws to it. Games show videos behind their menus like that: start the list, copy the picture,
+ * then add the menu. By the time the copy gets here, the list may already hold the menu as well:
+ * such a copy must not wait for the list, and what was added to the list later not overtake it.
+ */
+int geCopyIsBackground(const GxmGeCtx *c, const GxmGeRingCmd *cmd)
+{
+    uint32_t bpp = ((c->ge.regs[GE_CMD_FPF] & 3U) == GE_PSM_8888) ? 4U : 2U;
+
+    return cmd->op == GXM_GE_OP_DMAC_TO_VRAM && cmd->arg2 >= 480U * 272U * bpp &&
+           geVfbIsMainOff(c, cmd->arg0) && c->list_queue_len > 0U && c->slot_open[c->list_queue[0]];
+}
+
+int geCopyIsWaiting(const GxmGeCtx *c)
+{
+    const GxmGeShared *s = c->shm;
+
+    __sync_synchronize();
+    for (uint32_t i = s->ring_read; i != s->ring_write; ++i) {
+        GxmGeRingCmd cmd = s->ring[i & GXM_GE_RING_MASK];
+        if (geCopyIsBackground(c, &cmd))
+            return 1;
+    }
+    return 0;
 }
 
 static void drain_ready_lists(GxmGeCtx *c, int trace_only)
@@ -1606,6 +1883,8 @@ static void process_ring_cmd(GxmGeCtx *c, const GxmGeRingCmd *cmd, int trace_onl
         c->spad_valid = 0;
         if (idx < GXM_GE_MAX_LISTS) {
             c->slot_started[idx] = 0;
+            c->slot_open[idx]    = (cmd->arg2 != 0U);
+            c->sync_signal       = 0;
             list_queue_push(c, idx, (flags & GXM_GE_ENQ_FLAG_HEAD) != 0U);
         }
         break;
@@ -1668,7 +1947,8 @@ static void process_ring_cmd(GxmGeCtx *c, const GxmGeRingCmd *cmd, int trace_onl
         break;
 
     case GXM_GE_OP_DMAC_TO_VRAM: {
-        drain_ready_lists(c, trace_only);
+        if (trace_only || !geCopyIsBackground(c, cmd))
+            drain_ready_lists(c, trace_only);
         uint32_t off = cmd->arg0 & PSP_VRAM_MASK;
         uint32_t end = off + cmd->arg2;
         if (end > PSP_VRAM_SIZE) end = PSP_VRAM_SIZE;
@@ -1842,7 +2122,7 @@ int geInitGpuLazy(GxmGeCtx *c)
      * Total: 2432 KiB (0x260000) in full L1+L2 cached LPDDR (zero DCCIMVAC cfl tax!).
      */
     if (!c->work_mem_base) {
-        uint32_t work_sz = PSP_VRAM_SIZE + 384U * 1024U + GE_XSTART_SLAB_SIZE;
+        uint32_t work_sz = PSP_VRAM_SIZE + 384U * 1024U;
         SceUID   wuid    = sceKernelAllocMemBlock("GxmGeWork",
                                                   SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
                                                   work_sz, NULL);
@@ -1856,7 +2136,6 @@ int geInitGpuLazy(GxmGeCtx *c)
                 c->batch_l1_idx   = (uint16_t *)(c->work_mem_base + PSP_VRAM_SIZE + 160U * 1024U);
                 c->vtx_pf_mem     = c->work_mem_base + PSP_VRAM_SIZE + 192U * 1024U;
                 c->dl_cache_mem   = (uint32_t *)(c->work_mem_base + PSP_VRAM_SIZE + 256U * 1024U);
-                c->xstart_slab    = c->work_mem_base + PSP_VRAM_SIZE + 384U * 1024U;
             } else {
                 sceKernelFreeMemBlock(wuid);
             }
@@ -2880,6 +3159,16 @@ void gxmGeTerm(void)
         free(c->tex_scratch_buf);
         c->tex_scratch_buf = NULL;
     }
+    if (c->xstart_slab != NULL) {
+        sceKernelFreeMemBlock(c->xstart_slab_uid);
+        c->xstart_slab = NULL;
+    }
+    for (uint32_t p = 0; p < 32U; ++p) {
+        if (c->vram_base[p] != NULL) {
+            sceKernelFreeMemBlock(c->vram_base_uid[p]);
+            c->vram_base[p] = NULL;
+        }
+    }
     if (c->work_mem_uid >= 0) {
         sceKernelFreeMemBlock(c->work_mem_uid);
         c->work_mem_uid   = -1;
@@ -2889,7 +3178,6 @@ void gxmGeTerm(void)
         c->batch_l1_idx   = NULL;
         c->vtx_pf_mem     = NULL;
         c->dl_cache_mem   = NULL;
-        c->xstart_slab    = NULL;
     }
 
     ge_set_native_clocks(c, 0);

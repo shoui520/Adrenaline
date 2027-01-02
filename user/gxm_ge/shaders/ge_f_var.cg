@@ -25,7 +25,7 @@
  * blended alpha test, 196 with programmable FIXA/FIXB blending).
  *
  *   KIND  0 = plain           (opaque or HW blended)
- *         1 = cutout discard  (ATEST GREATER / GEQUAL, mask 0xFF)
+ *         1 = cutout discard  (ATEST GREATER / GEQUAL / LESS / LEQUAL, mask 0xFF)
  *         2 = blended cutout  (as 1, but failing pixels output alpha 0: no discard)
  *         3 = constant blend  (src * FIXA + dst * gray FIXB, blend ONE / SRC_ALPHA)
  *         4 = destination tint (first half of an RGB FIXB blend, blend ZERO / SRC_COLOR)
@@ -39,21 +39,29 @@
  *        12 = edges          (8 of a picture looked up like 7, e.g. outlines from the stencil)
  *        13 = blue as alpha  (for games that reach the alpha bits of their target that way)
  *        14 = the same for a picture looked up like 11
+ *        15 = blend in steps (any blend of a 16-bit target, cut off like the PSP does)
  *   TEX   0 = untextured, 1 = tex2D
  *   REPL  0 = TFUNC MODULATE, 1 = TFUNC REPLACE
  *   TCC   1 = texture alpha is used
  *   CD2   1 = TFUNC colour doubling
  *   LVL   0 = no fog / specular, 1 = fog, 2 = separate specular + fog
  *   ASC   1 = output alpha is scaled / replaced through uAlphaScale (KIND 0)
+ *         KIND 2: 1 = failing pixels get the colour uAlphaScale.y, too: 0 for blends like ONE / ONE
+ *                 or MAX, 1 for those that multiply
  *         KIND 5: 1 = 2 * alpha scales the source, 0 = it scales the destination
  *         KIND 13: 1 = blue is scaled by alpha first (blend SRC_ALPHA / ONE)
- *   ATE   1 = generic masked alpha test (KIND 3 and 4 only)
+ *   PROJ  1 = texture coordinates from a matrix, with a third one to divide by (KIND 0 to 2)
+ *   ADD   1 = TFUNC ADD instead of MODULATE (KIND 0 to 2, 7 and 11)
+ *         KIND 15: 1 = just the blend SRC_ALPHA / 1 - SRC_ALPHA
+ *   ATE   1 = generic masked alpha test (KIND 3 and 4), or one like in KIND 2 (KIND 9 and 15)
  */
 
 #include "ge_tests.cgh"
 
 struct GeFragIn {
-#if TEX
+#if PROJ
+    float3 uv      : TEXCOORD0;
+#elif TEX
     float2 uv      : TEXCOORD0;
 #endif
     half4  col     : TEXCOORD1;
@@ -72,7 +80,7 @@ uniform half4 uFogColor;
 uniform half4 uAlphaScale;  /* .x = multiplier, .y = constant */
 #endif
 #if KIND == 1 || KIND == 2
-uniform half4 uAlphaTest;   /* .x = lowest passing alpha */
+uniform half4 uAlphaTest;   /* alpha * .y has to reach .x: a lowest alpha, or with -1 a highest one */
 #endif
 #if KIND == 6 || KIND == 7 || KIND == 11 || KIND == 12 || KIND == 14
 uniform sampler2D uPal : TEXUNIT1;  /* 256 x 1 palette, already masked and offset */
@@ -103,14 +111,36 @@ uniform float4 uAlphaMask;  /* .x = step, .y = top (see ge_tests.cgh) */
   #endif
 #endif
 
+#if KIND == 10
+uniform float4 uStep;       /* .xyz = 1 / size of a colour step (0..255) */
+uniform float4 uTop;        /* .xyz = 255 / number of the brightest step */
+#endif
+#if KIND == 15
+uniform half4 uStep;        /* .rgb = colour steps in 0..1, .a = guard against rounding */
+uniform half4 uTop;         /* .rgb = 255 / number of the brightest step */
+uniform half4 uFixA;        /* source factor: .rgb + min(alpha * uAlphaScale.x, 1) * .a */
+uniform half4 uFixB;        /* destination factor, likewise with uAlphaScale.y */
+uniform half4 uAlphaScale;
+  #if ATE
+uniform half4 uAlphaTest;   /* as above */
+  #endif
+#endif
+
 #if KIND == 8
 uniform half4 uFixA;        /* .rgb = 1 for a channel the pixel mask protects */
 #endif
 #if KIND == 9
 uniform half4 uFixA;        /* .rgb = reference colour */
+  #if ATE
+uniform half4 uAlphaTest;   /* as above */
+  #endif
 #endif
 
 #if KIND == 8 || KIND == 12
+__nativecolor __regformat unsigned char4 main(
+    __regformat unsigned char4 fragColor : FRAGCOLOR,
+    GeFragIn input)
+#elif KIND == 15
 __nativecolor __regformat unsigned char4 main(
     __regformat unsigned char4 fragColor : FRAGCOLOR,
     GeFragIn input)
@@ -132,6 +162,8 @@ half4 main(GeFragIn input) : COLOR
     float  i = dot(tex2D<float4>(uTex, input.uv), uFixB) + uFixA.w;
     #endif
     half4  t = tex2D<half4>(uPal, float2(i, 0.5f));
+  #elif PROJ
+    half4 t = tex2Dproj<half4>(uTex, input.uv);
   #else
     half4 t = tex2D<half4>(uTex, input.uv);
   #endif
@@ -142,15 +174,27 @@ half4 main(GeFragIn input) : COLOR
      */
     float4 t2 = floor(float4(t) * 255.0f + 0.5f) * 2.0f + 1.0f;
     float4 c2 = floor(float4(c) * 255.0f + 0.5f) * 2.0f + 1.0f;
-    half4  p  = half4(floor(t2 * c2 / 1024.0f + 0.0002f) / 255.0f);
-    c.rgb = p.rgb;
+  #if REPL
+    float4 p  = floor(float4(t) * 255.0f + 0.5f);
+  #else
+    float4 p  = floor(t2 * c2 / 1024.0f + 0.0002f);
+  #endif
+  #if CD2
+    p.rgb = min(p.rgb * 2.0f, 255.0f);
+  #endif
+    c.rgb = half3(floor(floor(p.rgb * uStep.xyz + 0.01f) * uTop.xyz + 0.5f) / 255.0f);
     #if TCC
-    c.a = p.a;
+    c.a = half(p.a / 255.0f);
     #endif
   #elif REPL
     c.rgb = t.rgb;
     #if TCC
     c.a = t.a;
+    #endif
+  #elif ADD && KIND != 15
+    c.rgb = min(c.rgb + t.rgb, 1.0h);
+    #if TCC
+    c.a = c.a * t.a;
     #endif
   #elif TCC
     c = c * t;
@@ -162,10 +206,10 @@ half4 main(GeFragIn input) : COLOR
 #if LVL == 2
     c.rgb = c.rgb + input.specFog.rgb;
 #endif
-#if CD2
+#if CD2 && KIND != 10
     c.rgb = c.rgb * 2.0h;
 #endif
-#if LVL == 2 || CD2
+#if LVL == 2 || (CD2 && KIND != 10)
     c.rgb = min(c.rgb, 1.0h);
 #endif
 #if LVL
@@ -173,11 +217,16 @@ half4 main(GeFragIn input) : COLOR
 #endif
 
 #if KIND == 1
-    if (c.a < uAlphaTest.x)
+    if (c.a * uAlphaTest.y < uAlphaTest.x)
         discard;
 #elif KIND == 2
-    half scaled = min(c.a * uAlphaScale.x, 1.0h);
-    c.a = (c.a < uAlphaTest.x) ? 0.0h : scaled;
+    half fail = (half)(c.a * uAlphaTest.y < uAlphaTest.x);
+    c.a = min(c.a * uAlphaScale.x, 1.0h);
+  #if ASC
+    c = c - c * fail + fail * uAlphaScale.y;
+  #else
+    c.a = c.a - c.a * fail;
+  #endif
 #elif KIND == 3 || KIND == 4
     half4 hitCol;
     half4 missCol;
@@ -204,6 +253,10 @@ half4 main(GeFragIn input) : COLOR
   #endif
 #endif
 
+#if KIND == 9 && ATE
+    if (c.a * uAlphaTest.y < uAlphaTest.x)
+        discard;
+#endif
 #if KIND == 9
     half3 diff = abs(c.rgb - uFixA.rgb);
     half  most = max(max(diff.r, diff.g), diff.b);
@@ -226,7 +279,28 @@ half4 main(GeFragIn input) : COLOR
     c.a = min(c.a * uAlphaScale.x + uAlphaScale.y, 1.0h);
 #endif
 
-#if KIND == 8 || KIND == 12
+#if KIND == 15
+    /*
+     * Every layer of a 16-bit picture is cut off to whole colour steps: many faint ones on top of
+     * each other darken it.
+     */
+    half4 dst = half4(fragColor) * (1.0h / 255.0h);
+  #if ADD
+    half3 res = lerp(dst.rgb, c.rgb, c.a);
+  #else
+    half2 a   = min(c.a * uAlphaScale.xy, 1.0h);
+    half3 res = c.rgb * (uFixA.rgb + a.x * uFixA.a) + dst.rgb * (uFixB.rgb + a.y * uFixB.a);
+  #endif
+    /* No need to clamp: packing it does */
+    res = floor(res * uStep.rgb + uStep.a);
+    half4 outCol = half4(res * uTop.rgb, 0.0h);
+    unsigned char4 pixel = (unsigned char4)(outCol + 0.5h);
+    pixel.a = fragColor.a;
+  #if ATE
+    pixel = (c.a * uAlphaTest.y < uAlphaTest.x) ? fragColor : pixel;
+  #endif
+    return pixel;
+#elif KIND == 8 || KIND == 12
     /*
      * Equal colours have to give exactly 0: games look for anything else. Half precision is
      * off by up to 1/8 of a step here, so add 1/4: right for rounding as well as cutting off.
